@@ -26,6 +26,11 @@ class Runtime;
 
 class Rasterizer {
 public:
+    VAddr diag_cmd{};
+    VAddr diag_dcb{};
+    VAddr diag_setbase_cmd{};
+    VAddr diag_setbase_dcb{};
+
     explicit Rasterizer(const Instance& instance, Scheduler& scheduler, Runtime& runtime,
                         AmdGpu::Liverpool* liverpool);
     ~Rasterizer();
@@ -125,6 +130,13 @@ private:
 
     bool FilterDraw();
 
+    void WatchShaderBuffer(const Shader::Info& stage, u32 index, VAddr address, u64 size);
+    void WatchIndirectArgs(u64 fs_hash, VAddr base, u32 offset, u64 size, VAddr count_address);
+    void SyncGpuWrittenIndirectArgs(VAddr address, u64 size);
+    void ProbeIndirectArgs(u64 fs_hash, const VideoCore::Buffer* buffer, u64 offset, u64 size,
+                           const VideoCore::Buffer* count_buffer, u64 count_offset);
+    std::unique_ptr<VideoCore::Buffer> args_probe;
+    u32 args_probe_slot = 0;
     void BindBuffers(const Shader::Info& stage, Shader::Backend::Bindings& binding,
                      Shader::PushData& push_data);
     void BindTextures(const Shader::Info& stage, Shader::Backend::Bindings& binding);

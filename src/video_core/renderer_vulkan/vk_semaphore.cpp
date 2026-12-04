@@ -80,6 +80,9 @@ void Semaphore::Wait(u64 tick) {
         if (result == vk::Result::eSuccess) {
             break;
         }
+        if (result != vk::Result::eTimeout) {
+            ReportGpuFailure("timeline semaphore wait", result);
+        }
         ASSERT_MSG(result == vk::Result::eTimeout, "Timeline semaphore wait failed: {}",
                    vk::to_string(result));
         waited_s += 2;

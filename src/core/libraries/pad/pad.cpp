@@ -449,6 +449,16 @@ static void AutopilotNoteRealInput(const Input::State& s) {
                       s.axes[static_cast<int>(Input::Axis::TriggerLeft)] > 48 ||
                       s.axes[static_cast<int>(Input::Axis::TriggerRight)] > 48;
     if (used) {
+        if (AutopilotYieldSecondsLeft() == 0) {
+            LOG_WARNING(Lib_Pad,
+                        "[autopilot] real input: buttons {:#x} LX {} LY {} RX {} RY {} L2 {} R2 {}",
+                        static_cast<u32>(s.buttonsState), s.axes[static_cast<int>(Input::Axis::LeftX)],
+                        s.axes[static_cast<int>(Input::Axis::LeftY)],
+                        s.axes[static_cast<int>(Input::Axis::RightX)],
+                        s.axes[static_cast<int>(Input::Axis::RightY)],
+                        s.axes[static_cast<int>(Input::Axis::TriggerLeft)],
+                        s.axes[static_cast<int>(Input::Axis::TriggerRight)]);
+        }
         autopilot_last_real_input_ms.store(AutopilotNowMs(), std::memory_order_relaxed);
     }
 }
@@ -474,6 +484,21 @@ static AutopilotOutput AutopilotProduce() {
     // The delay counts from the first pad read, also when the panel switches it on later.
     static const auto start = std::chrono::steady_clock::now();
     AutopilotOutput out;
+    {
+        // nhlport diagnostic: log every change of what the autopilot is doing and why.
+        static int last_state = -1;
+        const int state = !AutopilotEnabled()               ? 0
+                          : AutopilotYieldSecondsLeft() > 0 ? 1
+                          : AutopilotInMatch()              ? 2
+                                                            : 3;
+        if (state != last_state) {
+            static constexpr const char* names[] = {"off", "paused by real controller input",
+                                                    "match mode", "menu mode"};
+            LOG_WARNING(Lib_Pad, "[autopilot] now {} (flip rate {})", names[state],
+                        autopilot_flip_rate.load(std::memory_order_relaxed));
+            last_state = state;
+        }
+    }
     if (!AutopilotEnabled() || AutopilotYieldSecondsLeft() > 0) {
         return out;
     }
@@ -534,6 +559,14 @@ int ProcessStates(OrbisPadData* pData, const Input::State* states, s32 num) {
     }
 
     const bool gamepad_input_intercepted = ImGui::Core::IsGamepadInputCaptured();
+    {
+        static bool last_intercepted = false;
+        if (gamepad_input_intercepted != last_intercepted) {
+            LOG_WARNING(Lib_Pad, "[autopilot] gamepad {} by the overlay",
+                        gamepad_input_intercepted ? "captured" : "released");
+            last_intercepted = gamepad_input_intercepted;
+        }
+    }
     for (int i = 0; i < num; i++) {
         pData[i] = {};
         if (gamepad_input_intercepted) {

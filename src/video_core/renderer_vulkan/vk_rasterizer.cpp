@@ -17,10 +17,13 @@
 #include "video_core/renderer_vulkan/vk_instance.h"
 #include "video_core/renderer_vulkan/vk_pipeline_cache.h"
 #include <array>
+#include <atomic>
+#include <cstring>
 #include <chrono>
 #include <cstdlib>
 #include <string>
 #include <fmt/format.h>
+#include <fmt/ranges.h>
 #include "video_core/perf_counters.h"
 #include "video_core/renderer_vulkan/vk_rasterizer.h"
 #include "video_core/renderer_vulkan/vk_runtime.h"
@@ -30,6 +33,18 @@
 #include "video_core/texture_cache/texture_cache.h"
 
 namespace Vulkan {
+
+namespace {
+// nhlport diagnostic: a skipped draw or dispatch leaves whatever it would have written unwritten.
+void NoteSkippedWork(const char* what, u64 hash) {
+    static std::atomic<u64> skipped{0};
+    const u64 n = ++skipped;
+    if (n <= 50 || n % 1000 == 0) {
+        LOG_WARNING(Render, "[skip] {} #{} (shader {:#x})", what, n, hash);
+    }
+}
+} // namespace
+
 
 static Shader::PushData MakeUserData(const AmdGpu::Regs& regs) {
     // TODO(roamic): Add support for multiple viewports and geometry shaders when ViewportIndex
@@ -301,6 +316,7 @@ void Rasterizer::Draw(bool is_indexed, u32 index_offset) {
     lap.Mark(PartPipeline);
     if (!pipeline) {
         VideoCore::Perf::draw_skip_pipeline.fetch_add(1, std::memory_order_relaxed);
+        NoteSkippedWork("no pipeline", 0);
         return;
     }
 
@@ -311,6 +327,7 @@ void Rasterizer::Draw(bool is_indexed, u32 index_offset) {
     current_lap = nullptr;
     if (!bound) {
         VideoCore::Perf::draw_skip_bind.fetch_add(1, std::memory_order_relaxed);
+        NoteSkippedWork("draw bind failed", 0);
         return;
     }
     const auto state = BeginRendering(pipeline);
@@ -377,12 +394,14 @@ void Rasterizer::DrawIndirect(bool is_indexed, VAddr arg_address, u32 offset, u3
     const GraphicsPipeline* pipeline = pipeline_cache.GetGraphicsPipeline(params);
     if (!pipeline) {
         VideoCore::Perf::draw_skip_pipeline.fetch_add(1, std::memory_order_relaxed);
+        NoteSkippedWork("no pipeline", 0);
         return;
     }
 
     PrepareRenderState(pipeline);
     if (!BindResources(pipeline)) {
         VideoCore::Perf::draw_skip_bind.fetch_add(1, std::memory_order_relaxed);
+        NoteSkippedWork("draw bind failed", 0);
         return;
     }
     const auto state = BeginRendering(pipeline);
@@ -393,6 +412,8 @@ void Rasterizer::DrawIndirect(bool is_indexed, VAddr arg_address, u32 offset, u3
     }
 
     const auto size = stride * max_count;
+    WatchIndirectArgs(pipeline->GetStage(Shader::SwStage::Fragment).pgm_hash, arg_address, offset,
+                      size, count_address);
     const auto [buffer, base] = buffer_cache.ObtainBuffer(arg_address + offset, size, false);
     needs_barrier |= runtime.IsBufferAccessed(buffer, base, size);
     bound_buffers.emplace_back(buffer, base, size, vk::AccessFlagBits2::eIndirectCommandRead);
@@ -409,6 +430,13 @@ void Rasterizer::DrawIndirect(bool is_indexed, VAddr arg_address, u32 offset, u3
     if (needs_barrier) {
         runtime.FlushBarriers();
     }
+    SyncGpuWrittenIndirectArgs(arg_address + offset, size);
+    if (count_address != 0) {
+        SyncGpuWrittenIndirectArgs(count_address, 4);
+    }
+    ProbeIndirectArgs(pipeline->GetStage(Shader::SwStage::Fragment).pgm_hash, buffer, base, size,
+                      count_address != 0 ? count_buffer : nullptr,
+                      count_address != 0 ? count_offset : 0);
 
     pipeline->BindResources(set_writes, push_data);
     UpdateDynamicState(pipeline, is_indexed);
@@ -463,6 +491,7 @@ void Rasterizer::DispatchDirect() {
     const ComputePipeline* pipeline = pipeline_cache.GetComputePipeline();
     if (!pipeline) {
         VideoCore::Perf::draw_skip_pipeline.fetch_add(1, std::memory_order_relaxed);
+        NoteSkippedWork("no pipeline", 0);
         return;
     }
 
@@ -510,6 +539,7 @@ void Rasterizer::DispatchIndirect(VAddr address, u32 offset, u32 size) {
     const ComputePipeline* pipeline = pipeline_cache.GetComputePipeline();
     if (!pipeline) {
         VideoCore::Perf::draw_skip_pipeline.fetch_add(1, std::memory_order_relaxed);
+        NoteSkippedWork("no pipeline", 0);
         return;
     }
 
@@ -537,6 +567,7 @@ void Rasterizer::DispatchIndirect(VAddr address, u32 offset, u32 size) {
     if (needs_barrier) {
         runtime.FlushBarriers();
     }
+    SyncGpuWrittenIndirectArgs(address + offset, size);
 
     scheduler.EndRendering();
     pipeline->BindResources(set_writes, push_data);
@@ -1328,6 +1359,167 @@ bool Rasterizer::IsComputeImageClear(const Pipeline* pipeline) {
     return true;
 }
 
+// nhlport diagnostic: NHLPORT_WATCH_SHADER=<pgm hash> logs the guest bytes each buffer of that
+// shader holds when a draw binds it, and whether the GPU last wrote them.
+void Rasterizer::WatchShaderBuffer(const Shader::Info& stage, u32 index, VAddr address,
+                                   u64 size) {
+    static const u64 watched = [] {
+        const char* env = std::getenv("NHLPORT_WATCH_SHADER");
+        return env ? std::strtoull(env, nullptr, 16) : 0ull;
+    }();
+    if (watched == 0 || stage.pgm_hash != watched) {
+        return;
+    }
+    static u64 logged = 0;
+    std::array<u32, 16> words{};
+    const u64 bytes = std::min<u64>(size, sizeof(words));
+    memory->CopySparseMemory(address, reinterpret_cast<u8*>(words.data()), bytes);
+    const bool odd = std::any_of(words.begin(), words.begin() + bytes / 4,
+                                 [](u32 w) { return w > 0x1000 && w < 0x30000000; });
+    if (logged++ >= 40 && !odd) {
+        return;
+    }
+    LOG_WARNING(Render, "[watch] shader {:#x} buffer {} at {:#x} size {} gpu-modified {}: {:08x}",
+                stage.pgm_hash, index, address, size,
+                buffer_cache.IsRegionGpuModified(address, size),
+                fmt::join(words.begin(), words.begin() + bytes / 4, " "));
+}
+
+// Indirect arguments the GPU wrote can come from shader stores the range tracker never sees
+// (pointer/DMA stores through the BDA page table, CP writes), so FlushBarriers may not order them
+// before the indirect read. Without the barrier the command processor can read the slot's old
+// contents: a fullscreen tile pass then gets a count in the billions and the GPU times out.
+// NHLPORT_INDIRECT_BARRIER=0 turns it off for comparison.
+void Rasterizer::SyncGpuWrittenIndirectArgs(VAddr address, u64 size) {
+    static const bool enabled = [] {
+        const char* env = std::getenv("NHLPORT_INDIRECT_BARRIER");
+        return !(env && *env == '0');
+    }();
+    if (!enabled || !buffer_cache.IsRegionGpuModified(address, size)) {
+        return;
+    }
+    scheduler.EndRendering();
+    const vk::MemoryBarrier2 barrier = {
+        .srcStageMask = vk::PipelineStageFlagBits2::eAllCommands,
+        .srcAccessMask = vk::AccessFlagBits2::eShaderWrite | vk::AccessFlagBits2::eTransferWrite |
+                         vk::AccessFlagBits2::eMemoryWrite,
+        .dstStageMask = vk::PipelineStageFlagBits2::eDrawIndirect,
+        .dstAccessMask = vk::AccessFlagBits2::eIndirectCommandRead,
+    };
+    scheduler.CommandBuffer().pipelineBarrier2(vk::DependencyInfo{
+        .memoryBarrierCount = 1,
+        .pMemoryBarriers = &barrier,
+    });
+}
+
+// nhlport diagnostic: NHLPORT_PROBE_INDIRECT=1 copies every indirect draw's arguments, as the GPU
+// sees them right before the draw, into a host-readable ring and logs huge counts once the
+// submission has finished (also the first draws of the NHLPORT_WATCH_SHADER fragment shader).
+void Rasterizer::ProbeIndirectArgs(u64 fs_hash, const VideoCore::Buffer* buffer, u64 offset,
+                                   u64 size, const VideoCore::Buffer* count_buffer,
+                                   u64 count_offset) {
+    static const bool enabled = [] {
+        const char* env = std::getenv("NHLPORT_PROBE_INDIRECT");
+        return env && *env == '1';
+    }();
+    static const u64 watched = [] {
+        const char* env = std::getenv("NHLPORT_WATCH_SHADER");
+        return env ? std::strtoull(env, nullptr, 16) : 0ull;
+    }();
+    if (!enabled) {
+        return;
+    }
+    constexpr u64 SlotSize = 32;
+    constexpr u32 SlotCount = 8192;
+    if (!args_probe) {
+        args_probe = std::make_unique<VideoCore::Buffer>(instance, 0, SlotSize * SlotCount,
+                                                         VideoCore::MemoryType::HostCached,
+                                                         "indirect args probe");
+    }
+    const u32 slot = args_probe_slot++ % SlotCount;
+    const u64 bytes = std::min<u64>(size, count_buffer ? SlotSize - 4 : SlotSize);
+    scheduler.EndRendering();
+    const auto cmdbuf = scheduler.CommandBuffer();
+    const vk::MemoryBarrier2 before = {
+        .srcStageMask = vk::PipelineStageFlagBits2::eAllCommands,
+        .srcAccessMask = vk::AccessFlagBits2::eMemoryWrite,
+        .dstStageMask = vk::PipelineStageFlagBits2::eCopy,
+        .dstAccessMask = vk::AccessFlagBits2::eTransferRead,
+    };
+    cmdbuf.pipelineBarrier2(vk::DependencyInfo{.memoryBarrierCount = 1, .pMemoryBarriers = &before});
+    cmdbuf.copyBuffer(buffer->Handle(), args_probe->Handle(),
+                      vk::BufferCopy{.srcOffset = offset, .dstOffset = slot * SlotSize, .size = bytes});
+    if (count_buffer) {
+        cmdbuf.copyBuffer(count_buffer->Handle(), args_probe->Handle(),
+                          vk::BufferCopy{.srcOffset = count_offset,
+                                         .dstOffset = slot * SlotSize + SlotSize - 4,
+                                         .size = 4});
+    }
+    const vk::MemoryBarrier2 after = {
+        .srcStageMask = vk::PipelineStageFlagBits2::eCopy,
+        .srcAccessMask = vk::AccessFlagBits2::eTransferWrite,
+        .dstStageMask = vk::PipelineStageFlagBits2::eHost,
+        .dstAccessMask = vk::AccessFlagBits2::eHostRead,
+    };
+    cmdbuf.pipelineBarrier2(vk::DependencyInfo{.memoryBarrierCount = 1, .pMemoryBarriers = &after});
+    static std::atomic<u32> watched_logged{0};
+    const bool log_always = watched != 0 && fs_hash == watched && watched_logged < 60;
+    const bool has_count = count_buffer != nullptr;
+    scheduler.DeferOperation([this, slot, bytes, fs_hash, log_always, has_count] {
+        args_probe->Invalidate(slot * SlotSize, SlotSize);
+        std::array<u32, SlotSize / 4> words{};
+        std::memcpy(words.data(), args_probe->mapped_data.data() + slot * SlotSize, SlotSize);
+        const u32 count = has_count ? words.back() : 0;
+        const bool huge = words[0] > 0x100000 || words[1] > 0x100000 || count > 0x10000;
+        if (!huge && !log_always) {
+            return;
+        }
+        if (log_always) {
+            ++watched_logged;
+        }
+        LOG_WARNING(Render, "[probe-ind] fs {:#x} gpu args: {:08x} count {}{}", fs_hash,
+                    fmt::join(words.begin(), words.begin() + bytes / 4, " "),
+                    has_count ? fmt::format("{:#x}", count) : std::string("-"),
+                    huge ? " HUGE" : "");
+    });
+}
+
+// nhlport diagnostic: with NHLPORT_WATCH_SHADER set, indirect draws whose fragment shader is the
+// watched one log their argument bytes (as the CPU sees them) and whether the GPU last wrote them.
+void Rasterizer::WatchIndirectArgs(u64 fs_hash, VAddr base, u32 offset, u64 size,
+                                   VAddr count_address) {
+    const VAddr address = base + offset;
+    static const u64 watched = [] {
+        const char* env = std::getenv("NHLPORT_WATCH_SHADER");
+        return env ? std::strtoull(env, nullptr, 16) : 0ull;
+    }();
+    if (watched == 0 || fs_hash != watched) {
+        return;
+    }
+    static u64 logged = 0;
+    std::array<u32, 8> words{};
+    const u64 bytes = std::min<u64>(size, sizeof(words));
+    memory->CopySparseMemory(address, reinterpret_cast<u8*>(words.data()), bytes);
+    u32 count = 0;
+    if (count_address != 0) {
+        memory->CopySparseMemory(count_address, reinterpret_cast<u8*>(&count), sizeof(count));
+    }
+    const bool odd = words[0] > 0x10000 || words[1] > 0x10000;
+    if (logged++ >= 200 && !odd) {
+        return;
+    }
+    LOG_WARNING(Render,
+                "[watch-ind] fs {:#x} base {:#x} + {:#x} | cmd {:#x} (dcb {:#x}, gpu-written {}) "
+                "set_base cmd {:#x} (dcb {:#x}) | args at {:#x} size {} gpu-modified {} "
+                "count {:#x}:{} gpu-modified {}: {:08x}{}",
+                fs_hash, base, offset, diag_cmd, diag_dcb,
+                buffer_cache.IsRegionGpuModified(diag_cmd, 16), diag_setbase_cmd,
+                diag_setbase_dcb, address, size, buffer_cache.IsRegionGpuModified(address, size),
+                count_address, count,
+                count_address ? buffer_cache.IsRegionGpuModified(count_address, 4) : false,
+                fmt::join(words.begin(), words.begin() + bytes / 4, " "), odd ? " ODD" : "");
+}
+
 void Rasterizer::BindBuffers(const Shader::Info& stage, Shader::Backend::Bindings& binding,
                              Shader::PushData& push_data) {
     const u64 alignment = instance.StorageMinAlignment();
@@ -1394,6 +1586,7 @@ void Rasterizer::BindBuffers(const Shader::Info& stage, Shader::Backend::Binding
                     LOG_ERROR(Render, "Clamped size from {} to {} for stage {:#x}",
                               vsharp.GetSize(), size, stage.pgm_hash);
                 }
+                WatchShaderBuffer(stage, binding.buffer, vsharp.base_address, size);
                 const auto [buffer, offset] = buffer_cache.ObtainBuffer(
                     vsharp.base_address, size, desc.is_written, desc.is_formatted);
                 const u64 offset_aligned = Common::AlignDown(offset, alignment);
