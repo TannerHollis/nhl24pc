@@ -3,6 +3,8 @@
 
 #pragma once
 
+#include <atomic>
+
 #include <condition_variable>
 
 #include "core/libraries/videoout/buffer.h"
@@ -52,6 +54,20 @@ class Presenter {
 public:
     Presenter(Frontend::WindowSDL& window, AmdGpu::Liverpool* liverpool);
     ~Presenter();
+
+    /// nhlport: the in-game Performance panel changed the present mode setting; the
+    /// swapchain is rebuilt with it before the next frame is presented.
+    void RequestPresentModeReload() {
+        present_mode_reload.store(true, std::memory_order_relaxed);
+    }
+
+    /// nhlport: video memory in use / available to this process, in bytes.
+    u64 GetVramUsed() const {
+        return instance.GetDeviceMemoryUsage();
+    }
+    u64 GetVramBudget() const {
+        return instance.GetTotalMemoryBudget();
+    }
 
     HostPasses::PostProcessingPass::Settings& GetPPSettingsRef() {
         return pp_settings;
@@ -124,6 +140,7 @@ private:
     Scheduler present_scheduler;
     Scheduler flip_scheduler;
     Swapchain swapchain;
+    std::atomic_bool present_mode_reload{false};
     Runtime runtime;
     std::unique_ptr<Rasterizer> rasterizer;
     VideoCore::TextureCache& texture_cache;

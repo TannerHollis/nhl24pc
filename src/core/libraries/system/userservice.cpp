@@ -12,6 +12,8 @@
 #include "core/libraries/libs.h"
 #include "core/libraries/np/np_handler.h"
 #include "core/libraries/np/np_manager.h"
+#include "core/libraries/net/net_trace.h"
+#include "core/libraries/np/port_account.h"
 #include "core/libraries/system/userservice.h"
 #include "core/libraries/system/userservice_error.h"
 #include "core/tls.h"
@@ -1120,6 +1122,15 @@ s32 PS4_SYSV_ABI sceUserServiceGetUserName(int user_id, char* user_name, std::si
         if (handle_len > 0) {
             name.assign(np_id.handle.data, handle_len);
         }
+    }
+
+    // nhlport: signed in to an online account (trace mode): the local user's name is the
+    // account's username, like the online id. users.json is left as it is.
+    if (Libraries::Net::Trace::Enabled()) {
+        if (const auto account_name = PortAccount::UserNameFor(user_id)) {
+            name = *account_name;
+        }
+        PortAccount::NoteUserNameGiven(name);
     }
 
     if (size < name.length() + 1) {

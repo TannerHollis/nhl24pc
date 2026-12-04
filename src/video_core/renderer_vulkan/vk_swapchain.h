@@ -25,6 +25,11 @@ public:
     /// Creates (or recreates) the swapchain with a given size.
     void Create(u32 width, u32 height);
 
+    /// nhlport: re-reads the present mode setting; takes effect on the next Recreate.
+    void ReloadPresentMode() {
+        FindPresentMode();
+    }
+
     /// Recreates the swapchain with a given size and current surface.
     void Recreate(u32 width, u32 height);
 

@@ -501,8 +501,18 @@ public:
         return total_memory_budget;
     }
 
+    /// nhlport: remembers a draw / dispatch so a device loss can name what the GPU was doing.
+    void SetCrashMarker(vk::CommandBuffer cmdbuf, const void* pipeline, bool compute,
+                        std::array<u32, 4> args = {}) const;
+
+    /// nhlport: body of ReportGpuFailure.
+    void LogGpuFailure(const char* where, vk::Result result) const;
+
     /// nhlport: current device memory use and budget of the heaps the allocator may use.
     [[nodiscard]] std::pair<u64, u64> QueryMemoryUsage() const;
+
+    /// nhlport: (bytes handed out, bytes reserved) by the allocator on those heaps.
+    [[nodiscard]] std::pair<u64, u64> QueryAllocatorBytes() const;
 
     /// Determines if a format is supported for a set of feature flags.
     [[nodiscard]] bool IsFormatSupported(vk::Format format, vk::FormatFeatureFlags2 flags) const;
@@ -583,6 +593,8 @@ private:
     bool image_2d_view_of_3d{};
     bool image_view_min_lod{};
     bool shader_clock{};
+    bool device_fault{};
+    bool nv_checkpoints{};
     bool supports_memory_budget{};
     bool supports_block_texel_view{};
     u64 total_memory_budget{};

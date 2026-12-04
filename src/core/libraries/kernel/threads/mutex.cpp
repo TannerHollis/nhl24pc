@@ -6,10 +6,12 @@
 
 #include "common/arch.h"
 #include "common/assert.h"
+#include "common/logging/log.h"
 #include "common/types.h"
 #include "core/libraries/kernel/kernel.h"
 #include "core/libraries/kernel/posix_error.h"
 #include "core/libraries/kernel/threads/pthread.h"
+#include "core/thread.h"
 #include "core/libraries/libs.h"
 
 namespace Libraries::Kernel {
@@ -192,6 +194,65 @@ s32 PthreadMutex::SelfLock(const OrbisKernelTimespec* abstime, u64 usec) {
     }
 }
 
+#ifdef _WIN64
+// Diagnostics: where is the thread that holds a mutex someone has waited on for seconds? Suspends
+// it briefly, unwinds its host frames and scans its stack for guest code addresses. Nothing is
+// allocated while it is suspended.
+static void LogHolderStack(const PthreadMutex& m, Pthread* holder) {
+    if (holder == nullptr || !holder->native_thr) {
+        return;
+    }
+    const HANDLE h = reinterpret_cast<HANDLE>(holder->native_thr->GetHandle());
+    u64 host[16] = {};
+    u64 guest[16] = {};
+    int nhost = 0;
+    int nguest = 0;
+    if (SuspendThread(h) == static_cast<DWORD>(-1)) {
+        return;
+    }
+    CONTEXT ctx{};
+    ctx.ContextFlags = CONTEXT_FULL;
+    if (GetThreadContext(h, &ctx)) {
+        u64 words[0x200] = {};
+        SIZE_T got = 0;
+        if (ReadProcessMemory(GetCurrentProcess(), reinterpret_cast<void*>(ctx.Rsp), words,
+                              sizeof(words), &got)) {
+            for (size_t i = 0; i < got / sizeof(u64) && nguest < 16; ++i) {
+                const u64 v = words[i];
+                if ((v >= 0x4000000 && v < 0x10000000) || (v >= 0x80000000 && v < 0xA0000000)) {
+                    guest[nguest++] = v;
+                }
+            }
+        }
+        CONTEXT c = ctx;
+        for (; nhost < 16 && c.Rip != 0; ++nhost) {
+            host[nhost] = c.Rip;
+            DWORD64 image_base = 0;
+            const auto* fn = RtlLookupFunctionEntry(c.Rip, &image_base, nullptr);
+            if (fn == nullptr) {
+                break;
+            }
+            void* handler_data = nullptr;
+            DWORD64 establisher = 0;
+            RtlVirtualUnwind(UNW_FLAG_NHANDLER, image_base, c.Rip, const_cast<PRUNTIME_FUNCTION>(fn),
+                             &c, &handler_data, &establisher, nullptr);
+        }
+    }
+    ResumeThread(h);
+    const u64 exe = reinterpret_cast<u64>(GetModuleHandleW(nullptr));
+    std::string text = fmt::format("mutex '{}' holder '{}' stack: host (exe+)", m.name, holder->name);
+    for (int i = 0; i < nhost; ++i) {
+        text += host[i] >= exe && host[i] < exe + 0x10000000 ? fmt::format(" {:#x}", host[i] - exe)
+                                                               : fmt::format(" ({:#x})", host[i]);
+    }
+    text += " | guest";
+    for (int i = 0; i < nguest; ++i) {
+        text += fmt::format(" {:#x}", guest[i]);
+    }
+    LOG_WARNING(Kernel_Pthread, "{}", text);
+}
+#endif
+
 s32 PthreadMutex::Lock(const OrbisKernelTimespec* abstime, u64 usec) {
     Pthread* curthread = g_curthread;
     if (m_owner.load(std::memory_order_acquire) == curthread) {
@@ -209,6 +270,7 @@ s32 PthreadMutex::Lock(const OrbisKernelTimespec* abstime, u64 usec) {
         while (count--) {
             if (m_lock.try_lock()) {
                 m_owner.store(curthread, std::memory_order_release);
+                m_acquired = std::chrono::steady_clock::now();
                 return 0;
             }
             CPU_SPINWAIT;
@@ -219,6 +281,7 @@ s32 PthreadMutex::Lock(const OrbisKernelTimespec* abstime, u64 usec) {
             std::this_thread::yield();
             if (m_lock.try_lock()) {
                 m_owner.store(curthread, std::memory_order_release);
+                m_acquired = std::chrono::steady_clock::now();
                 return 0;
             }
         }
@@ -226,7 +289,23 @@ s32 PthreadMutex::Lock(const OrbisKernelTimespec* abstime, u64 usec) {
 
     s32 ret = 0;
     if (abstime == nullptr) {
+        const auto wait_start = std::chrono::steady_clock::now();
+        Pthread* holder = m_owner.load(std::memory_order_acquire);
+        const std::string holder_name = holder != nullptr ? holder->name : std::string{"-"};
+#ifdef _WIN64
+        if (!m_lock.try_lock_for(std::chrono::seconds(5))) {
+            LogHolderStack(*this, m_owner.load(std::memory_order_acquire));
+            m_lock.lock();
+        }
+#else
         m_lock.lock();
+#endif
+        const auto waited = std::chrono::steady_clock::now() - wait_start;
+        if (waited > std::chrono::seconds(2)) {
+            LOG_WARNING(Kernel_Pthread, "mutex '{}' took {} ms to acquire (held by '{}' when the wait began)",
+                        name, std::chrono::duration_cast<std::chrono::milliseconds>(waited).count(),
+                        holder_name);
+        }
     } else if (abstime != THR_RELTIME && (abstime->tv_nsec < 0 || abstime->tv_nsec >= 1000000000))
         [[unlikely]] {
         ret = POSIX_EINVAL;
@@ -239,6 +318,7 @@ s32 PthreadMutex::Lock(const OrbisKernelTimespec* abstime, u64 usec) {
     }
     if (ret == 0) {
         m_owner.store(curthread, std::memory_order_release);
+        m_acquired = std::chrono::steady_clock::now();
     }
     return ret;
 }
@@ -251,6 +331,7 @@ s32 PthreadMutex::TryLock() {
     const s32 ret = m_lock.try_lock() ? 0 : POSIX_EBUSY;
     if (ret == 0) {
         m_owner.store(curthread, std::memory_order_release);
+        m_acquired = std::chrono::steady_clock::now();
     }
     return ret;
 }
@@ -291,6 +372,12 @@ s32 PthreadMutex::Unlock() {
         const bool deferred = True(m_flags & PthreadMutexFlags::Deferred);
         m_flags &= ~PthreadMutexFlags::Deferred;
 
+        const auto held = std::chrono::steady_clock::now() - m_acquired;
+        if (held > std::chrono::seconds(2)) {
+            LOG_WARNING(Kernel_Pthread, "mutex '{}' was held {} ms by '{}'", name,
+                        std::chrono::duration_cast<std::chrono::milliseconds>(held).count(),
+                        curthread->name);
+        }
         m_owner.store(nullptr, std::memory_order_release);
         m_lock.unlock();
 
@@ -301,8 +388,34 @@ s32 PthreadMutex::Unlock() {
     return 0;
 }
 
+// Likely guest return addresses above a guest call into us: values on the stack that fall in
+// the game executable's usual load range, for diagnostics only.
+static std::string GuestCallers(void* frame) {
+    std::string out;
+#ifdef _WIN64
+    u64 words[0x400] = {};
+    SIZE_T got = 0;
+    if (!ReadProcessMemory(GetCurrentProcess(), frame, words, sizeof(words), &got)) {
+        return out;
+    }
+    int found = 0;
+    for (size_t i = 0; i < got / sizeof(u64) && found < 12; ++i) {
+        if (words[i] >= 0x4000000 && words[i] < 0x10000000) {
+            out += fmt::format(" {:#x}", words[i]);
+            ++found;
+        }
+    }
+#endif
+    return out;
+}
+
 s32 PS4_SYSV_ABI posix_pthread_mutex_unlock(PthreadMutexT* mutex) {
     PthreadMutex* mp = *mutex;
+    if (mp > THR_MUTEX_DESTROYED && mp->m_owner.load(std::memory_order_acquire) == g_curthread &&
+        std::chrono::steady_clock::now() - mp->m_acquired > std::chrono::seconds(2)) {
+        LOG_WARNING(Kernel_Pthread, "mutex '{}' long hold released from{}", mp->name,
+                    GuestCallers(__builtin_frame_address(0)));
+    }
     if (mp <= THR_MUTEX_DESTROYED) [[unlikely]] {
         if (mp == THR_MUTEX_DESTROYED) {
             return POSIX_EINVAL;

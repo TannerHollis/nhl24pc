@@ -10,6 +10,7 @@
 #include <string_view>
 #include <magic_enum/magic_enum.hpp>
 #include "common/elf_info.h"
+#include "core/libraries/net/net_trace.h"
 #include "core/emulator_settings.h"
 #include "core/libraries/kernel/process.h"
 #include "core/libraries/kernel/time.h"
@@ -769,7 +770,7 @@ s32 sendRequest(s64 requestId, s32 partIndex, const void* pData, u64 dataSize, s
     unlockContext(context);
 
     // Stubbing sceNpManagerIntGetSigninState call with a config check.
-    if (!EmulatorSettings.IsShadNetEnabled()) {
+    if (!EmulatorSettings.IsShadNetEnabled() && !Libraries::Net::Trace::Enabled()) {
         releaseRequest(request);
         releaseUserContext(user_context);
         releaseContext(context);
@@ -777,7 +778,12 @@ s32 sendRequest(s64 requestId, s32 partIndex, const void* pData, u64 dataSize, s
     }
 
     if (request->http_request_id == 0) {
-        std::string base_url = EmulatorSettings.GetShadNetWebApiServer();
+        // nhlport trace mode: PSN web API calls go to the stand-in, the API group in the path.
+        std::string base_url = Libraries::Net::Trace::Enabled()
+                                   ? "http://127.0.0.1:" +
+                                         std::to_string(Libraries::Net::Trace::WebSinkPort) +
+                                         "/psn/" + request->userApiGroup
+                                   : EmulatorSettings.GetShadNetWebApiServer();
         // sceHttpCreateConnectionWithURL expects a template id, not the raw libhttp
         // context id that NpWebApi was initialized with. Create a template from the
         // context first, then open the connection against it.

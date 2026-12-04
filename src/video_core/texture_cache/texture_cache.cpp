@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Copyright 2024-2026 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <chrono>
 #include <cstdlib>
 #include <cstring>
 #include <array>
@@ -9,7 +10,10 @@
 #include "common/diag_log.h"
 #include "common/io_file.h"
 #include "common/path_util.h"
+#include <map>
+#include <set>
 #include <tuple>
+#include <vector>
 #include <limits>
 #include <xxhash.h>
 
@@ -119,13 +123,13 @@ void TextureCache::DownloadImageMemory(ImageId image_id, bool sync) {
     if (sync) {
         scheduler.Finish();
         download.Invalidate();
-        Core::Memory::Instance()->TryWriteBacking(std::bit_cast<u8*>(image.info.guest_address),
+        (VideoCore::Perf::gpu_signals.fetch_add(1, std::memory_order_relaxed), Core::Memory::Instance())->TryWriteBacking(std::bit_cast<u8*>(image.info.guest_address),
                                                   download.mapped, download_size);
     } else {
         scheduler.DeferPriorityOperation(
             [this, device_addr = image.info.guest_address, download, download_size] {
                 download.Invalidate();
-                Core::Memory::Instance()->TryWriteBacking(std::bit_cast<u8*>(device_addr),
+                (VideoCore::Perf::gpu_signals.fetch_add(1, std::memory_order_relaxed), Core::Memory::Instance())->TryWriteBacking(std::bit_cast<u8*>(device_addr),
                                                           download.mapped, download_size);
                 runtime.GetStagingPool().FreeDeferred(download);
             });
@@ -390,6 +394,18 @@ std::tuple<ImageId, int, int> TextureCache::ResolveOverlap(const ImageInfo& imag
     auto& cache_image = slot_images[cache_image_id];
     const bool safe_to_delete =
         scheduler.CurrentTick() - cache_image.tick_accessed_last > NUM_FRAMES_BEFORE_REMOVAL;
+    // nhlport: the lookup works in 256-byte buckets; this is the exact test.
+    const bool shares_memory =
+        cache_image.info.guest_address < image_info.guest_address + image_info.guest_size &&
+        image_info.guest_address < cache_image.info.guest_address + cache_image.info.guest_size;
+    if (shares_memory && cache_image.info.IsTiled() && cache_image.SafeToDownload()) {
+        // Rendered content that was never written back to guest memory covers this part.
+        const VAddr begin = std::max(cache_image.info.guest_address, image_info.guest_address);
+        const VAddr end =
+            std::min(cache_image.info.guest_address + cache_image.info.guest_size,
+                     image_info.guest_address + image_info.guest_size);
+        find_gpu_owned_bytes += end - begin;
+    }
 
     // Equal address
     if (image_info.guest_address == cache_image.info.guest_address) {
@@ -646,13 +662,21 @@ std::tuple<ImageId, int, int> TextureCache::ResolveOverlap(const ImageInfo& imag
         if (safe_to_delete) {
             VideoCore::Perf::NoteFree(VideoCore::Perf::FreeRightChance);
             FreeImage(cache_image_id);
+        } else if (shares_memory) {
+            // nhlport: the game reused this memory for something else (NHL 24's transient target
+            // pool shifts with every dynamic resolution step). Upstream forgot the old image
+            // here, and it lived on until another overlap happened to find it idle; whole sets of
+            // render targets piled up, gigabytes within seconds. Free it once it goes unused.
+            NoteStaleAlias(cache_image_id);
         }
 
         return {{}, -1, -1};
     } else {
         // Left overlap, the image from cache is a possible subresource of the image requested
+        bool subresource = false;
         if (auto mip = cache_image.info.MipOf(image_info); mip >= 0) {
             if (auto slice = cache_image.info.SliceOf(image_info, mip); slice >= 0) {
+                subresource = true;
                 // We have a larger image created and a separate one, representing a subres of it
                 // bound as render target. In this case we need to rebind render target.
                 if (cache_image.binding.is_target) {
@@ -696,6 +720,10 @@ std::tuple<ImageId, int, int> TextureCache::ResolveOverlap(const ImageInfo& imag
                     FreeImage(cache_image_id);
                 }
             }
+        }
+        if (!subresource && shares_memory) {
+            // nhlport: a chance overlap from the other side, see above.
+            NoteStaleAlias(cache_image_id);
         }
     }
 
@@ -758,7 +786,12 @@ ImageId TextureCache::ExpandImage(const ImageInfo& info, ImageId image_id) {
     auto& src_image = slot_images[image_id];
     auto& new_image = slot_images[new_image_id];
 
-    RefreshImage(new_image);
+    // nhlport: a resized render target takes its content from the old image, not from memory.
+    if (!(True(src_image.flags & ImageFlagBits::GpuModified) &&
+          (src_image.usage.render_target || src_image.usage.depth_target) &&
+          SkipFreshTargetUpload(new_image))) {
+        RefreshImage(new_image);
+    }
     runtime.CopyImage(&src_image, &new_image);
 
     if (src_image.binding.is_bound || src_image.binding.is_target) {
@@ -826,6 +859,7 @@ ImageId TextureCache::FindImage(ImageDesc& desc, bool exact_fmt) {
     // Try to resolve overlaps (if any)
     int view_mip{-1};
     int view_slice{-1};
+    find_gpu_owned_bytes = 0;
     if (!image_id) {
         for (const auto& cache_id : image_ids) {
             view_mip = -1;
@@ -864,6 +898,9 @@ ImageId TextureCache::FindImage(ImageDesc& desc, bool exact_fmt) {
         }
         image_id = slot_images.Insert(instance, runtime, slot_image_views, new_info);
         RegisterImage(image_id);
+        // nhlport: most of this memory belongs to images the GPU rendered and the game is now
+        // reusing (its transient target pool). Guest memory has none of that content.
+        slot_images[image_id].skip_initial_upload = find_gpu_owned_bytes * 2 >= info.guest_size;
     }
 
     VideoCore::Perf::current_request = nullptr;
@@ -909,6 +946,47 @@ ImageId TextureCache::FindImageFromRange(VAddr address, size_t size, bool ensure
     return {};
 }
 
+bool TextureCache::SkipFreshTargetUpload(Image& image) {
+    // NHLPORT_SKIP_TARGET_UPLOAD=0 restores the upstream behaviour: every new image is filled
+    // from guest memory first, render targets included. For a tiled target that memory holds
+    // nothing the emulator ever wrote back (tiled images are never downloaded), so the copy,
+    // detile and upload (8-16 MB per 1080p target, dozens of targets on every dynamic resolution
+    // step) only produced stutter.
+    static const bool enabled = [] {
+        const char* v = std::getenv("NHLPORT_SKIP_TARGET_UPLOAD");
+        return !(v && *v == '0');
+    }();
+    const auto& info = image.info;
+    // Only an image that was never filled still carries all three dirty bits.
+    if (!enabled || (image.flags & ImageFlagBits::Dirty) != ImageFlagBits::Dirty ||
+        !info.IsTiled() || info.num_samples > 1 || info.props.is_block ||
+        info.pixel_format == vk::Format::eUndefined) {
+        return false;
+    }
+    // Data the GPU wrote into this memory as a buffer is real content. Depth is exempt: the game
+    // never authors a depth buffer, and its metadata clears mark the range every frame.
+    if (!info.props.is_depth &&
+        buffer_cache.IsRegionGpuModified(info.guest_address, info.guest_size)) {
+        return false;
+    }
+    if (info.props.is_depth) {
+        image.flags &= ~ImageFlagBits::Dirty;
+    } else {
+        runtime.ClearImage(&image, SubresourceRange{{}, info.resources},
+                           vk::ClearValue{vk::ClearColorValue{std::array{0.f, 0.f, 0.f, 0.f}}});
+    }
+    static std::atomic<u64> n{0};
+    static std::atomic<u64> bytes{0};
+    const u64 total = bytes.fetch_add(info.guest_size, std::memory_order_relaxed) + info.guest_size;
+    const u64 k = n.fetch_add(1, std::memory_order_relaxed) + 1;
+    if (k <= 20 || k % 5000 == 0) {
+        LOG_INFO(Render, "target upload skipped #{}: {}x{} {} @ {:#x} ({} MB skipped so far)", k,
+                 info.size.width, info.size.height, vk::to_string(info.pixel_format),
+                 info.guest_address, total >> 20);
+    }
+    return true;
+}
+
 ImageView& TextureCache::FindTexture(ImageId image_id, const ImageDesc& desc) {
     Image& image = slot_images[image_id];
     if (desc.type == BindingType::Storage) {
@@ -931,6 +1009,7 @@ ImageView& TextureCache::FindRenderTarget(ImageId image_id, const ImageDesc& des
         download_images.emplace(image_id);
     }
     image.usage.render_target = 1u;
+    SkipFreshTargetUpload(image);
     UpdateImage(image_id);
 
     // Register meta data for this color buffer
@@ -949,6 +1028,7 @@ ImageView& TextureCache::FindDepthTarget(ImageId image_id, const ImageDesc& desc
     Image& image = slot_images[image_id];
     image.flags |= ImageFlagBits::GpuModified;
     image.usage.depth_target = 1u;
+    SkipFreshTargetUpload(image);
     UpdateImage(image_id);
 
     // Register meta data for this depth buffer
@@ -1028,8 +1108,38 @@ void TextureCache::DumpImage(ImageId image_id) {
                 path.string(), bytes);
 }
 
+// nhlport diagnostics: which images are filled from guest memory, by shape and state.
+struct RefreshStat {
+    u64 count = 0;
+    u64 bytes = 0;
+};
+static std::map<std::tuple<u32, u32, u32, u32, u32>, RefreshStat> refresh_stats;
+
+static void DumpRefreshStats() {
+    std::vector<std::pair<std::tuple<u32, u32, u32, u32, u32>, RefreshStat>> order(
+        refresh_stats.begin(), refresh_stats.end());
+    std::ranges::sort(order, [](const auto& a, const auto& b) { return a.second.bytes > b.second.bytes; });
+    u64 total = 0;
+    for (const auto& entry : order) {
+        total += entry.second.bytes;
+    }
+    for (size_t i = 0; i < order.size() && i < 16; ++i) {
+        const auto& [w, h, format, levels, state] = order[i].first;
+        LOG_WARNING(Render, "[refresh] {}x{} {} mips {} |{}{}{}{}{}{}| {} uploads = {} MB (all: {} MB)",
+                    w, h, vk::to_string(static_cast<vk::Format>(format)), levels,
+                    state & 1 ? " fresh" : " reupload", state & 2 ? " tiled" : " linear",
+                    state & 4 ? " target" : "", state & 8 ? " gpu-written" : "",
+                    state & 16 ? " from-gpu-buffer" : "", state & 32 ? " depth" : "",
+                    order[i].second.count, order[i].second.bytes >> 20, total >> 20);
+    }
+    refresh_stats.clear();
+}
+
 void TextureCache::RefreshImage(Image& image) {
     if (False(image.flags & ImageFlagBits::Dirty) || image.info.num_samples > 1) {
+        return;
+    }
+    if (std::exchange(image.skip_initial_upload, false) && SkipFreshTargetUpload(image)) {
         return;
     }
 
@@ -1112,6 +1222,22 @@ void TextureCache::RefreshImage(Image& image) {
         copy.bufferOffset += offset;
     }
 
+    {
+        const u32 state =
+            ((image.flags & ImageFlagBits::Dirty) == ImageFlagBits::Dirty ? 1u : 0u) |
+            (image.info.IsTiled() ? 2u : 0u) |
+            (image.usage.render_target || image.usage.depth_target ? 4u : 0u) |
+            (is_gpu_modified ? 8u : 0u) |
+            (buffer_cache.IsRegionGpuModified(image.info.guest_address, image.info.guest_size)
+                 ? 16u
+                 : 0u) |
+            (image.info.props.is_depth ? 32u : 0u);
+        auto& stat = refresh_stats[{image.info.size.width, image.info.size.height,
+                                    static_cast<u32>(image.info.pixel_format),
+                                    image.info.resources.levels, state}];
+        ++stat.count;
+        stat.bytes += image.info.guest_size;
+    }
     Diag::C::tc_refresh.fetch_add(1, std::memory_order_relaxed);
     Diag::C::tc_refresh_bytes.fetch_add(image.info.guest_size, std::memory_order_relaxed);
     runtime.UploadImage(&image, buffer, image_copies);
@@ -1298,9 +1424,12 @@ void TextureCache::GarbageCollectImages() {
     const auto configure = [&](bool allow_aggressive) {
         pressured = total_used_memory >= pressure_gc_memory;
         aggresive = allow_aggressive && total_used_memory >= critical_gc_memory;
-        ticks_to_destroy = aggresive ? 160 : pressured ? 80 : 16;
+        // nhlport: the higher the pressure, the younger an image may be when evicted
+        // (was 160 / 80 / 16 ticks, which freed the least when memory was shortest).
+        // One tick is one frame: 1 s / 4 s / 10 s at 60 fps.
+        ticks_to_destroy = aggresive ? 60 : pressured ? 240 : 600;
         ticks_to_destroy = std::min(ticks_to_destroy, gc_tick);
-        num_deletions = aggresive ? 40 : pressured ? 20 : 10;
+        num_deletions = aggresive ? 80 : pressured ? 30 : 10;
     };
     const auto clean_up = [&](Image& image) {
         if (num_deletions == 0) {
@@ -1356,18 +1485,29 @@ void TextureCache::CollectStaleAliases() {
     SmallVector<ImageId, 16> superseded;
     {
         std::scoped_lock lk{stale_aliases_mutex};
-        const u64 tick = scheduler.CurrentTick();
+        // nhlport: idle is counted in guest frames (was scheduler ticks, of which a frame has a
+        // varying number), and any image that took over part of the memory supersedes this one,
+        // not only one at the same base address. NHLPORT_STALE_FRAMES sets the idle frames.
+        static const u64 stale_frames = [] {
+            const char* v = std::getenv("NHLPORT_STALE_FRAMES");
+            return v && *v ? static_cast<u64>(std::max(1, std::atoi(v))) : u64{3};
+        }();
         for (const ImageId image_id : stale_aliases) {
             const Image& image = slot_images[image_id];
-            if (tick - image.tick_accessed_last <= NUM_FRAMES_BEFORE_REMOVAL) {
+            if (gc_tick - image.tick < stale_frames) {
                 continue;
             }
             bool newer = false;
-            ForEachImageWithAddress(image.info.guest_address, [&](ImageId other_id, Image& other) {
-                newer |= other_id != image_id &&
-                         other.info.guest_address == image.info.guest_address &&
-                         other.tick_accessed_last > image.tick_accessed_last;
-            });
+            ForEachImageInRegion(image.info.guest_address, image.info.guest_size,
+                                 [&](ImageId other_id, Image& other) {
+                                     newer |=
+                                         other_id != image_id &&
+                                         other.tick_accessed_last > image.tick_accessed_last &&
+                                         other.info.guest_address <
+                                             image.info.guest_address + image.info.guest_size &&
+                                         image.info.guest_address <
+                                             other.info.guest_address + other.info.guest_size;
+                                 });
             if (newer) {
                 superseded.push_back(image_id);
             }
@@ -1419,10 +1559,239 @@ void TextureCache::GarbageCollectSamplers() {
     }
 }
 
+static u64 ImageHostBytes(const Image& image) {
+    u64 bytes = 0;
+    for (const auto& backing : image.backing_images) {
+        bytes += backing.image.size_bytes;
+    }
+    return bytes;
+}
+
+/// nhlport: arena memory not requested for this many frames is released by the brake.
+static constexpr u64 IdleBufferFrames = 600;
+/// nhlport: GPU-written tiled images idle this long may be dropped by the brake.
+static constexpr u64 IdleLockedTicks = 30;
+
+void TextureCache::LogMemoryBreakdown(const char* why, u64 used, u64 budget) {
+    // Age is measured in garbage collector runs (one per guest frame).
+    constexpr u64 RecentTicks = 4;
+    struct Group {
+        u64 count = 0;
+        u64 bytes = 0;
+        void Add(u64 size) {
+            ++count;
+            bytes += size;
+        }
+    } total, recent, clean, copy_back, locked;
+    // nhlport: what the GPU-written tiled images are, grouped by shape.
+    struct Shape {
+        u64 count = 0;
+        u64 bytes = 0;
+        u64 min_age = ~0ULL;
+        u64 max_age = 0;
+        u64 old = 0; // idle for more than 60 frames
+        u64 old_bytes = 0;
+        std::set<VAddr> addrs;
+    };
+    std::map<std::tuple<u32, u32, u32, u32, u32, u32, bool>, Shape> shapes;
+    image_lru_cache.ForEachItemBelow(gc_tick, [&](Image& image) {
+        const u64 size = ImageHostBytes(image);
+        const bool download = image.SafeToDownload();
+        total.Add(size);
+        if (download && image.info.IsTiled()) {
+            locked.Add(size);
+            const auto& info = image.info;
+            auto& shape = shapes[{info.size.width, info.size.height, info.size.depth,
+                                  static_cast<u32>(info.pixel_format), info.resources.levels,
+                                  info.resources.layers, info.props.is_depth != 0}];
+            const u64 age = gc_tick - image.tick;
+            ++shape.count;
+            shape.bytes += size;
+            shape.min_age = std::min(shape.min_age, age);
+            shape.max_age = std::max(shape.max_age, age);
+            if (age > 60) {
+                ++shape.old;
+                shape.old_bytes += size;
+            }
+            shape.addrs.insert(info.guest_address);
+        } else if (gc_tick - image.tick < RecentTicks) {
+            recent.Add(size);
+        } else if (download) {
+            copy_back.Add(size);
+        } else {
+            clean.Add(size);
+        }
+    });
+    const auto [allocated, reserved] = instance.QueryAllocatorBytes();
+    const u64 arenas = buffer_cache.GetArenaMemoryBytes();
+    const u64 arenas_idle = buffer_cache.GetIdleArenaBytes(IdleBufferFrames);
+    const s64 other = static_cast<s64>(used) - static_cast<s64>(reserved + arenas);
+    LOG_WARNING(Render_Vulkan,
+                "[vram] {}: used {} / budget {} MB | game buffers {} MB ({} MB idle) | allocator {} MB in use, "
+                "{} MB reserved | other {} MB",
+                why, used >> 20, budget >> 20, arenas >> 20, arenas_idle >> 20, allocated >> 20,
+                reserved >> 20,
+                other / (1024 * 1024));
+    LOG_WARNING(Render_Vulkan,
+                "[vram] {}: images {} = {} MB | locked (GPU-written, tiled) {} = {} MB | used "
+                "recently {} = {} MB | idle {} = {} MB | idle needing copy-back {} = {} MB",
+                why, total.count, total.bytes >> 20, locked.count, locked.bytes >> 20,
+                recent.count, recent.bytes >> 20, clean.count, clean.bytes >> 20, copy_back.count,
+                copy_back.bytes >> 20);
+    if (locked.bytes >= 1024_MB) {
+        std::vector<std::pair<const std::tuple<u32, u32, u32, u32, u32, u32, bool>*, const Shape*>>
+            order;
+        for (const auto& [key, shape] : shapes) {
+            order.emplace_back(&key, &shape);
+        }
+        std::ranges::sort(order, [](const auto& a, const auto& b) {
+            return a.second->bytes > b.second->bytes;
+        });
+        for (size_t i = 0; i < order.size() && i < 14; ++i) {
+            const auto& [w, h, d, format, levels, layers, depth] = *order[i].first;
+            const Shape& s = *order[i].second;
+            LOG_WARNING(Render_Vulkan,
+                        "[vram] {}: locked {}x{}x{} {} mips {} layers {}{}: {} images at {} "
+                        "addresses = {} MB | idle >60 frames: {} = {} MB | age {}..{} frames",
+                        why, w, h, d, vk::to_string(static_cast<vk::Format>(format)), levels,
+                        layers, depth ? " depth" : "", s.count, s.addrs.size(), s.bytes >> 20,
+                        s.old, s.old_bytes >> 20, s.min_age, s.max_age);
+        }
+    }
+}
+
+void TextureCache::RelieveMemoryPressure() {
+    // NHLPORT_VRAM_BRAKE_PCT: percent of the budget that triggers the brake, 0 disables it.
+    static const u64 brake_pct = [] {
+        if (const char* v = std::getenv("NHLPORT_VRAM_BRAKE_PCT"); v && *v) {
+            return static_cast<u64>(std::clamp(std::atoi(v), 0, 100));
+        }
+        return u64{88};
+    }();
+    if (!instance.CanReportMemoryUsage()) {
+        return;
+    }
+    const auto [used, budget] = instance.QueryMemoryUsage();
+    if (used > budget / 100 * 75 &&
+        (gc_tick >= next_report_tick || used > last_report_used + 512_MB)) {
+        LogMemoryBreakdown("watch", used, budget);
+        next_report_tick = gc_tick + 600;
+        last_report_used = used;
+    }
+    if (brake_pct == 0 || used <= budget / 100 * brake_pct || gc_tick < next_brake_tick) {
+        return;
+    }
+    const auto start = std::chrono::steady_clock::now();
+    LogMemoryBreakdown("brake, before", used, budget);
+
+    const u64 wanted = used - std::min<u64>(used, budget / 100 * std::min<u64>(75, brake_pct * 86 / 100));
+    // NHLPORT_VRAM_EVICT_LOCKED=1: as a last resort also drop GPU-written tiled images. Their
+    // content cannot be copied back (it cost the pause menu its glyphs), so this is off unless
+    // asked for; stale render targets are freed at the source now (CollectStaleAliases).
+    static const bool evict_locked = [] {
+        const char* v = std::getenv("NHLPORT_VRAM_EVICT_LOCKED");
+        return v && *v == '1';
+    }();
+    u64 freed_bytes = 0;
+    u64 freed_count = 0;
+    u64 locked_count = 0;
+    u64 locked_bytes = 0;
+
+    // Buffer memory first: releasing it loses nothing.
+    scheduler.Finish();
+    scheduler.PopPendingOperations();
+    const u64 buffer_bytes = buffer_cache.ReleaseIdleMemory(IdleBufferFrames, true);
+    freed_bytes += buffer_bytes;
+
+    const auto evict = [&](u64 min_age, bool locked) {
+        image_lru_cache.ForEachItemBelow(gc_tick - std::min(min_age, gc_tick), [&](Image& image) {
+            if (freed_bytes >= wanted) {
+                return true;
+            }
+            const bool download = image.SafeToDownload();
+            if (download && image.info.IsTiled()) {
+                if (!locked) {
+                    return false;
+                }
+                const u64 size = ImageHostBytes(image);
+                freed_bytes += size;
+                locked_bytes += size;
+                ++freed_count;
+                ++locked_count;
+                VideoCore::Perf::NoteFree(VideoCore::Perf::FreeGc);
+                FreeImage(slot_images.GetSlotId(image));
+                return false;
+            }
+            const auto image_id = slot_images.GetSlotId(image);
+            freed_bytes += ImageHostBytes(image);
+            ++freed_count;
+            if (download) {
+                DownloadImageMemory(image_id);
+            }
+            VideoCore::Perf::NoteFree(VideoCore::Perf::FreeGc);
+            FreeImage(image_id);
+            return false;
+        });
+    };
+    evict(4, false);
+    if (freed_bytes < wanted) {
+        evict(1, false);
+    }
+    if (freed_bytes < wanted && evict_locked) {
+        evict(IdleLockedTicks, true);
+    }
+
+    // Images are destroyed only once the GPU is done with them.
+    scheduler.Finish();
+    scheduler.PopPendingOperations();
+
+    const auto [after, after_budget] = instance.QueryMemoryUsage();
+    const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                        std::chrono::steady_clock::now() - start)
+                        .count();
+    LOG_WARNING(Render_Vulkan,
+                "[vram] brake: released {} images ({} MB; of those {} GPU-written = {} MB) and "
+                "{} MB of buffers, used {} -> {} MB, took {} ms",
+                freed_count, (freed_bytes - buffer_bytes) >> 20, locked_count, locked_bytes >> 20,
+                buffer_bytes >> 20, used >> 20, after >> 20, ms);
+    LogMemoryBreakdown("brake, after", after, after_budget);
+    // Back off when it could not get below the line, to avoid stalling every frame.
+    next_brake_tick = gc_tick + (after > after_budget / 100 * brake_pct ? 120 : 30);
+    last_report_used = after;
+}
+
 void TextureCache::RunGarbageCollector() {
     CollectStaleAliases();
     GarbageCollectImages();
+    RelieveMemoryPressure();
+    buffer_cache.AdvanceFrame();
+    // nhlport: buffer memory the game stopped using goes back without waiting for the GPU.
+    if (gc_tick % 120 == 60 && buffer_cache.GetIdleArenaBytes(IdleBufferFrames) >= 64_MB) {
+        buffer_cache.ReleaseIdleMemory(IdleBufferFrames, false);
+    }
     GarbageCollectSamplers();
+    if (gc_tick % 3600 == 3599) {
+        // nhlport diagnostics (NHLPORT_DIAG only): uploads by kind, and how many render passes
+        // the draws really needed.
+        static const bool diag = [] {
+            const char* v = std::getenv("NHLPORT_DIAG");
+            return v && *v == '1';
+        }();
+        static u64 last_real = 0;
+        static u64 last_state = 0;
+        const u64 real = Diag::C::real_render_passes.load(std::memory_order_relaxed);
+        const u64 state = Diag::C::render_passes.load(std::memory_order_relaxed);
+        if (diag) {
+            DumpRefreshStats();
+            LOG_WARNING(Render, "[passes] last 3600 frames: {} render passes for {} draw states "
+                        "({:.1f} passes per frame)", real - last_real, state - last_state,
+                        double(real - last_real) / 3600.0);
+        } else {
+            refresh_stats.clear();
+        }
+        last_real = real;
+        last_state = state;
+    }
     ++gc_tick;
 }
 

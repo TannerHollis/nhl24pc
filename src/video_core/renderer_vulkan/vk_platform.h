@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include <source_location>
 #include <fmt/format.h>
 
 #include "common/assert.h"
@@ -50,8 +51,17 @@ void SetObjectName(vk::Device device, const HandleType& handle, const char* form
     SetObjectName(device, handle, debug_name);
 }
 
+/// nhlport: logs VRAM use and, after a device loss, the driver's fault report and the last
+/// GPU checkpoints. Safe to call from any failure path; does nothing before device creation.
+void ReportGpuFailure(const char* where, vk::Result result);
+
 template <StringLiteral msg = "">
-static void Check(vk::Result r) {
+static void Check(vk::Result r,
+                  std::source_location loc = std::source_location::current()) {
+    if (r != vk::Result::eSuccess) {
+        ReportGpuFailure(fmt::format("{}:{}", loc.file_name(), loc.line()).c_str(),
+                         r);
+    }
     if constexpr (msg.len <= 1) {
         ASSERT_MSG(r == vk::Result::eSuccess, "vk::Result={}", vk::to_string(r));
     } else {
@@ -61,7 +71,12 @@ static void Check(vk::Result r) {
 }
 
 template <StringLiteral msg = "", typename T>
-static T Check(vk::ResultValue<T> r) {
+static T Check(vk::ResultValue<T> r,
+               std::source_location loc = std::source_location::current()) {
+    if (r.result != vk::Result::eSuccess) {
+        ReportGpuFailure(fmt::format("{}:{}", loc.file_name(), loc.line()).c_str(),
+                         r.result);
+    }
     if constexpr (msg.len <= 1) {
         ASSERT_MSG(r.result == vk::Result::eSuccess, "vk::Result={}", vk::to_string(r.result));
     } else {

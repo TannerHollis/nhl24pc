@@ -665,6 +665,8 @@ set(NP_LIBS src/core/libraries/np/np_error.h
             src/core/libraries/np/object_manager.h
             src/core/libraries/np/np_handler.cpp
             src/core/libraries/np/np_handler.h
+            src/core/libraries/np/port_account.cpp
+            src/core/libraries/np/port_account.h
             src/core/libraries/np/signaling_handler.cpp
             src/core/libraries/np/signaling_handler.h
             src/core/libraries/np/np_commerce/np_commerce.cpp
@@ -891,6 +893,8 @@ set(NET_LIB   src/core/libraries/net/net.cpp
               src/core/libraries/net/net_p2p_ioctl.cpp
               src/core/libraries/net/net_p2p_ioctl.h
               src/core/libraries/net/net_resolver.cpp
+              src/core/libraries/net/net_trace.cpp
+              src/core/libraries/net/net_trace.h
               src/core/libraries/net/net_resolver.h
               src/core/libraries/net/net_translate.cpp
               src/core/libraries/net/net_translate.h
@@ -1152,6 +1156,8 @@ set(SHADER_RECOMPILER src/shader_recompiler/profile.h
 )
 
 set(VIDEO_CORE src/video_core/amdgpu/cb_db_extent.h
+               src/video_core/amdgpu/gpu_sampler.cpp
+               src/video_core/amdgpu/gpu_sampler.h
                src/video_core/amdgpu/liverpool.cpp
                src/video_core/amdgpu/liverpool.h
                src/video_core/amdgpu/pixel_format.cpp

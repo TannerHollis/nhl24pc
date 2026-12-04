@@ -3,9 +3,14 @@
 
 #include <chrono>
 #include "common/diag_log.h"
+#include <fstream>
 #include <ranges>
+#include <span>
+#include <xxhash.h>
 
+#include "common/elf_info.h"
 #include "common/hash.h"
+#include "common/thread.h"
 #include "common/io_file.h"
 #include "common/path_util.h"
 #include "core/debug_state.h"
@@ -42,6 +47,125 @@ using Shader::Output;
 using Shader::SwStage;
 
 constexpr static auto SpirvVersion1_6 = 0x00010600U;
+
+static std::mutex g_active_cache_mutex;
+static PipelineCache* g_active_cache{};
+
+namespace {
+
+constexpr u32 VkBlobMagic = 0x43505653; // "SVPC"
+constexpr u32 VkBlobVersion = 1;
+
+struct VkBlobHeader {
+    u32 magic;
+    u32 version;
+    u32 vendor_id;
+    u32 device_id;
+    u32 driver_version;
+    u32 reserved;
+    std::array<u8, VK_UUID_SIZE> uuid;
+    u64 data_size;
+    u64 data_hash;
+};
+
+VkBlobHeader MakeVkBlobHeader(const Instance& instance, size_t size, u64 hash) {
+    return VkBlobHeader{
+        .magic = VkBlobMagic,
+        .version = VkBlobVersion,
+        .vendor_id = instance.GetVendorID(),
+        .device_id = instance.GetDeviceID(),
+        .driver_version = instance.GetDriverVersion(),
+        .reserved = 0,
+        .uuid = instance.GetPipelineCacheUUID(),
+        .data_size = size,
+        .data_hash = hash,
+    };
+}
+
+std::vector<u8> LoadVkBlob(const std::filesystem::path& path, const Instance& instance) {
+    std::ifstream file{path, std::ios::binary};
+    if (!file) {
+        LOG_INFO(Render_Vulkan, "No pipeline cache blob at {}, starting empty", path.string());
+        return {};
+    }
+    VkBlobHeader header{};
+    file.read(reinterpret_cast<char*>(&header), sizeof(header));
+    const auto expected = MakeVkBlobHeader(instance, 0, 0);
+    if (!file || header.magic != VkBlobMagic || header.version != VkBlobVersion) {
+        LOG_WARNING(Render_Vulkan, "Pipeline cache blob {} is corrupt, starting empty",
+                    path.string());
+        return {};
+    }
+    if (header.vendor_id != expected.vendor_id || header.device_id != expected.device_id ||
+        header.driver_version != expected.driver_version || header.uuid != expected.uuid) {
+        LOG_INFO(Render_Vulkan,
+                 "Pipeline cache blob was made by another GPU or driver, starting empty");
+        return {};
+    }
+    if (header.data_size < sizeof(VkPipelineCacheHeaderVersionOne) ||
+        header.data_size > (u64{1} << 32)) {
+        LOG_WARNING(Render_Vulkan, "Pipeline cache blob {} has a bad size, starting empty",
+                    path.string());
+        return {};
+    }
+    std::vector<u8> data(header.data_size);
+    file.read(reinterpret_cast<char*>(data.data()), data.size());
+    if (!file || XXH3_64bits(data.data(), data.size()) != header.data_hash) {
+        LOG_WARNING(Render_Vulkan, "Pipeline cache blob {} failed its checksum, starting empty",
+                    path.string());
+        return {};
+    }
+    VkPipelineCacheHeaderVersionOne vk_header{};
+    std::memcpy(&vk_header, data.data(), sizeof(vk_header));
+    if (vk_header.headerSize < sizeof(vk_header) ||
+        vk_header.headerVersion != VK_PIPELINE_CACHE_HEADER_VERSION_ONE ||
+        vk_header.vendorID != expected.vendor_id || vk_header.deviceID != expected.device_id ||
+        std::memcmp(vk_header.pipelineCacheUUID, expected.uuid.data(), VK_UUID_SIZE) != 0) {
+        LOG_WARNING(Render_Vulkan,
+                    "Pipeline cache blob {} does not match this device, starting empty",
+                    path.string());
+        return {};
+    }
+    LOG_INFO(Render_Vulkan, "Loaded pipeline cache blob: {} bytes from {}", data.size(),
+             path.string());
+    return data;
+}
+
+bool WriteFileAtomic(const std::filesystem::path& path, std::span<const u8> header,
+                     std::span<const u8> payload) {
+    std::error_code ec;
+    std::filesystem::create_directories(path.parent_path(), ec);
+    auto tmp_path = path;
+    tmp_path += fmt::format(".{}.tmp", std::chrono::steady_clock::now().time_since_epoch().count());
+    {
+        std::ofstream file{tmp_path, std::ios::binary | std::ios::trunc};
+        file.write(reinterpret_cast<const char*>(header.data()), header.size());
+        file.write(reinterpret_cast<const char*>(payload.data()), payload.size());
+        file.flush();
+        if (!file) {
+            LOG_WARNING(Render_Vulkan, "Failed to write {}", tmp_path.string());
+            file.close();
+            std::filesystem::remove(tmp_path, ec);
+            return false;
+        }
+    }
+    std::filesystem::rename(tmp_path, path, ec);
+    if (ec) {
+        LOG_WARNING(Render_Vulkan, "Failed to replace {}: {}", path.string(), ec.message());
+        std::filesystem::remove(tmp_path, ec);
+        return false;
+    }
+    return true;
+}
+
+bool WriteVkBlob(const std::filesystem::path& path, const Instance& instance,
+                 const std::vector<u8>& data, u64 hash) {
+    const auto header = MakeVkBlobHeader(instance, data.size(), hash);
+    return WriteFileAtomic(path, std::span{reinterpret_cast<const u8*>(&header), sizeof(header)},
+                           data);
+}
+
+} // namespace
 
 constexpr static std::array DescriptorHeapSizes = {
     vk::DescriptorPoolSize{vk::DescriptorType::eUniformBuffer, 512},
@@ -343,15 +467,121 @@ PipelineCache::PipelineCache(const Instance& instance_, Scheduler& scheduler_,
         .needs_clip_distance_emulation = instance.GetDriverID() == vk::DriverId::eNvidiaProprietary,
         .supports_shader_stencil_export = instance_.IsShaderStencilExportSupported(),
     };
-    WarmUp();
+    CreateVkPipelineCache();
 
-    auto [cache_result, cache] = instance.GetDevice().createPipelineCacheUnique({});
-    ASSERT_MSG(cache_result == vk::Result::eSuccess, "Failed to create pipeline cache: {}",
-               vk::to_string(cache_result));
-    pipeline_cache = std::move(cache);
+    const auto warmup_start = std::chrono::steady_clock::now();
+    WarmUp();
+    LOG_INFO(Render_Vulkan, "Pipeline warm-up took {:.1f} ms",
+             std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() -
+                                                       warmup_start)
+                 .count());
+
+    if (!vk_blob_path.empty()) {
+        SaveVkPipelineCacheBlob("warm-up");
+        vk_blob_saver = std::jthread{[this](std::stop_token stoken) { BlobSaverLoop(stoken); }};
+        std::scoped_lock lk{g_active_cache_mutex};
+        g_active_cache = this;
+    }
 }
 
-PipelineCache::~PipelineCache() = default;
+PipelineCache::~PipelineCache() {
+    {
+        std::scoped_lock lk{g_active_cache_mutex};
+        if (g_active_cache == this) {
+            g_active_cache = nullptr;
+        }
+    }
+    if (vk_blob_saver.joinable()) {
+        vk_blob_saver.request_stop();
+        vk_blob_cv.notify_all();
+        vk_blob_saver.join();
+    }
+    if (!vk_blob_path.empty()) {
+        SaveVkPipelineCacheBlob("shutdown");
+    }
+}
+
+void FlushPipelineCacheBlob() {
+    std::scoped_lock lk{g_active_cache_mutex};
+    if (g_active_cache) {
+        g_active_cache->SaveVkPipelineCacheBlob("shutdown");
+    }
+}
+
+void PipelineCache::CreateVkPipelineCache() {
+    std::vector<u8> initial_data;
+    if (EmulatorSettings.IsPipelineCacheEnabled()) {
+        using namespace Common::FS;
+        const auto serial = std::string{Common::ElfInfo::Instance().GameSerial()};
+        vk_blob_path = EmulatorSettings.IsPipelineCacheArchived()
+                           ? GetUserPath(PathType::CacheDir) / (serial + ".vkpc")
+                           : GetUserPath(PathType::CacheDir) / serial / "vk_pipeline_cache.bin";
+        initial_data = LoadVkBlob(vk_blob_path, instance);
+    }
+
+    vk::PipelineCacheCreateInfo cache_ci{
+        .initialDataSize = initial_data.size(),
+        .pInitialData = initial_data.data(),
+    };
+    auto [cache_result, cache] = instance.GetDevice().createPipelineCacheUnique(cache_ci);
+    if (cache_result == vk::Result::eSuccess) {
+        pipeline_cache = std::move(cache);
+    } else if (!initial_data.empty()) {
+        LOG_WARNING(Render_Vulkan, "Driver rejected the pipeline cache blob ({}), starting empty",
+                    vk::to_string(cache_result));
+        initial_data.clear();
+        auto [empty_result, empty_cache] = instance.GetDevice().createPipelineCacheUnique({});
+        cache_result = empty_result;
+        pipeline_cache = std::move(empty_cache);
+    }
+    ASSERT_MSG(cache_result == vk::Result::eSuccess, "Failed to create pipeline cache: {}",
+               vk::to_string(cache_result));
+
+    if (!initial_data.empty()) {
+        vk_blob_saved_hash = XXH3_64bits(initial_data.data(), initial_data.size());
+    }
+}
+
+void PipelineCache::SaveVkPipelineCacheBlob(const char* reason) {
+    std::scoped_lock lk{vk_blob_save_mutex};
+    const u64 compiled = NumPipelinesCompiled();
+    auto [result, data] = instance.GetDevice().getPipelineCacheData(*pipeline_cache);
+    if (result != vk::Result::eSuccess || data.empty()) {
+        LOG_WARNING(Render_Vulkan, "vkGetPipelineCacheData failed: {}", vk::to_string(result));
+        return;
+    }
+    const u64 hash = XXH3_64bits(data.data(), data.size());
+    vk_blob_saved_pipelines = compiled;
+    if (hash == vk_blob_saved_hash) {
+        return;
+    }
+    const auto start = std::chrono::steady_clock::now();
+    if (WriteVkBlob(vk_blob_path, instance, data, hash)) {
+        vk_blob_saved_hash = hash;
+        LOG_INFO(Render_Vulkan, "Saved pipeline cache blob ({}): {} bytes to {} in {:.1f} ms",
+                 reason, data.size(), vk_blob_path.string(),
+                 std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() -
+                                                           start)
+                     .count());
+    }
+}
+
+void PipelineCache::BlobSaverLoop(std::stop_token stoken) {
+    Common::SetCurrentThreadName("shadPS4:VkPipelineCacheSave");
+    constexpr auto SaveInterval = std::chrono::seconds{15};
+    while (!stoken.stop_requested()) {
+        {
+            std::unique_lock lk{vk_blob_cv_mutex};
+            vk_blob_cv.wait_for(lk, stoken, SaveInterval, [] { return false; });
+        }
+        if (stoken.stop_requested()) {
+            break;
+        }
+        if (NumPipelinesCompiled() != vk_blob_saved_pipelines) {
+            SaveVkPipelineCacheBlob("periodic");
+        }
+    }
+}
 
 const GraphicsPipeline* PipelineCache::GetGraphicsPipeline(const DrawIndirectParams params) {
     draw_indirect_params = params;

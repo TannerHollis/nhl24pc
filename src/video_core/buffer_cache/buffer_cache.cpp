@@ -5,6 +5,7 @@
 #include <chrono>
 #include <cstdlib>
 #include <magic_enum/magic_enum.hpp>
+#include <xxhash.h>
 
 #include "common/diag_log.h"
 #include "common/alignment.h"
@@ -88,6 +89,10 @@ BufferCache::BufferCache(const Vulkan::Instance& instance_, Vulkan::Scheduler& s
                     ? "a separate copy/compute engine"
                     : (instance.HasTransferQueue() ? "the transfer queue" : "the graphics queue"));
         }
+    }
+    // NHLPORT_STREAM_REUSE: 1 = reuse repeated copies, 2 = copy and verify; default always copy.
+    if (const char* env = std::getenv("NHLPORT_STREAM_REUSE")) {
+        stream_reuse_mode = env[0] == '1' ? 1 : (env[0] == '2' ? 2 : 0);
     }
     const auto queue_families = instance.GetBufferQueueFamilies();
     const vk::BufferCreateInfo probe_ci = {
@@ -240,6 +245,7 @@ void BufferCache::NoteGpuWrite(VAddr device_addr, u64 size) {
 }
 
 void BufferCache::DownloadMemory(const Buffer* arena, VAddr device_addr, u64 size) {
+    VideoCore::Perf::gpu_signals.fetch_add(1, std::memory_order_relaxed);
     boost::container::small_vector<vk::BufferCopy, 1> copies;
     u64 total_size_bytes = 0;
     const VAddr arena_base = arena->cpu_addr;
@@ -357,6 +363,9 @@ void BufferCache::DownloadMemory(const Buffer* arena, VAddr device_addr, u64 siz
         {
             std::scoped_lock lk{Vulkan::Scheduler::submit_mutex};
             const auto submit_result = instance.GetTransferQueue().submit(submit_info);
+            if (submit_result != vk::Result::eSuccess) {
+                Vulkan::ReportGpuFailure("readback submit", submit_result);
+            }
             ASSERT_MSG(submit_result == vk::Result::eSuccess, "Readback submit failed: {}",
                        vk::to_string(submit_result));
         }
@@ -369,6 +378,11 @@ void BufferCache::DownloadMemory(const Buffer* arena, VAddr device_addr, u64 siz
         VideoCore::Perf::gpu_stall_ns.fetch_add(waited_ns, std::memory_order_relaxed);
         Diag::C::readback_wait_ns.fetch_add(static_cast<u64>(waited_ns), std::memory_order_relaxed);
         if (waited_ns > 1000000000LL) {
+            // nhlport: a wait this long means the GPU stopped; record what it was doing while
+            // the checkpoints are still there (the next call usually dies on an assertion).
+            if (waited_ns > 3000000000LL) {
+                Vulkan::ReportGpuFailure("readback wait", vk::Result::eErrorDeviceLost);
+            }
             LOG_WARNING(Render, "readback waited {} ms: graphics tick {} (current {}, known {}), "
                                 "transfer value {} (known {}), {} ranges {} bytes, window {:#x}",
                         waited_ns / 1000000, max_tick, scheduler.CurrentTick(),
@@ -400,9 +414,45 @@ std::pair<const Buffer*, u64> BufferCache::ObtainBuffer(VAddr device_addr, u32 s
                                                         bool is_written, bool is_texel_buffer) {
     // For read-only buffers use device local stream buffer to reduce renderpass breaks.
     if (!is_written && size <= STREAM_THRESHOLD && !IsRegionGpuModified(device_addr, size)) {
+        // nhlport: draws bind the same small constant buffers over and over (about 6 binds per
+        // draw, 14 MB per frame). A copy made earlier is reused while nothing could have changed
+        // the guest bytes legitimately: same host submission, no label/fence write or interrupt
+        // from this thread since (the only way the game learns its buffers were consumed), no
+        // GPU write, and the stream buffer has not wrapped.
+        StreamCopy* slot = nullptr;
+        bool same = false;
+        const u32 signals = VideoCore::Perf::gpu_signals.load(std::memory_order_relaxed);
+        const u32 tick = static_cast<u32>(scheduler.CurrentTick());
+        if (stream_reuse_mode != 0) {
+            slot = &stream_copies[((device_addr * 0x9E3779B97F4A7C15ull) ^ size) >> 51];
+            same = slot->addr == device_addr && slot->size == size &&
+                   slot->wraps == stream_buffer.Wraps() && slot->signals == signals &&
+                   slot->tick == tick;
+            if (same && stream_reuse_mode == 1) {
+                return {&stream_buffer, slot->offset};
+            }
+        }
         const auto [data, offset] = stream_buffer.Map(size, instance.UniformMinAlignment());
         memory->CopySparseMemory(device_addr, data, size);
         stream_buffer.Commit();
+        if (slot) {
+            u64 hash = 0;
+            if (stream_reuse_mode == 2) {
+                // Check mode: copy as usual and count reuses that would have been wrong. The
+                // guest bytes are hashed (the stream memory is write-combined, never read it).
+                std::array<u8, STREAM_THRESHOLD> tmp;
+                memory->CopySparseMemory(device_addr, tmp.data(), size);
+                hash = XXH3_64bits(tmp.data(), size);
+                ++stream_stats.copies;
+                stream_stats.hits += same;
+                stream_stats.stale += same && slot->hash != hash;
+                if ((stream_stats.copies & 0x3FFFFF) == 0) {
+                    LOG_WARNING(Render, "[stream-reuse] {} copies, {} reusable, {} would be stale",
+                                stream_stats.copies, stream_stats.hits, stream_stats.stale);
+                }
+            }
+            *slot = {device_addr, offset, hash, size, stream_buffer.Wraps(), signals, tick};
+        }
         return {&stream_buffer, offset};
     }
     const u64 first_block = device_addr >> block_shift;
@@ -508,6 +558,14 @@ void BufferCache::EnsureResident(const Buffer* arena, u64 first_block, u64 last_
         bind_ranges.Add({start, end});
     });
 
+    // nhlport: note the use, so idle allocations can be released under memory pressure.
+    resident_ranges.ForEachInRange(first_block, last_block + 1, [&](const Backing& backing) {
+        if (const auto it = arena_allocations.find(AllocationKey(backing.memory));
+            it != arena_allocations.end()) {
+            it->second.last_use = frame_tick;
+        }
+    });
+
     if (bind_ranges.Empty()) {
         return;
     }
@@ -521,6 +579,8 @@ void BufferCache::EnsureResident(const Buffer* arena, u64 first_block, u64 last_
         .memoryTypeIndex = arena_memory_type_index,
     };
     const auto device_memory = Vulkan::Check(instance.GetDevice().allocateMemory(alloc_info));
+    arena_memory_bytes += alloc_info.allocationSize;
+    arena_allocations[AllocationKey(device_memory)] = {alloc_info.allocationSize, frame_tick};
 
     boost::container::small_vector<vk::BufferCopy, 8> copies;
     const auto staging =
@@ -671,6 +731,122 @@ bool BufferCache::SynchronizeMemoryFromImage(const Buffer* arena, VAddr device_a
     return true;
 }
 
+u64 BufferCache::GetIdleArenaBytes(u64 min_idle_frames) const {
+    u64 bytes = 0;
+    for (const auto& [key, allocation] : arena_allocations) {
+        if (frame_tick - allocation.last_use >= min_idle_frames) {
+            bytes += allocation.size;
+        }
+    }
+    return bytes;
+}
+
+u64 BufferCache::ReleaseIdleMemory(u64 min_idle_frames, bool wait) {
+    // NHLPORT_BUFFER_RELEASE=0 keeps all arena memory, as before.
+    static const bool enabled = [] {
+        const char* v = std::getenv("NHLPORT_BUFFER_RELEASE");
+        return !(v && *v == '0');
+    }();
+    if (!enabled) {
+        return 0;
+    }
+    absl::flat_hash_map<u64, vk::DeviceMemory> idle;
+    for (const auto& [key, allocation] : arena_allocations) {
+        if (frame_tick - allocation.last_use >= min_idle_frames) {
+            idle.emplace(key, vk::DeviceMemory{});
+        }
+    }
+    if (idle.empty()) {
+        return 0;
+    }
+    struct Range {
+        u64 start;
+        u64 end;
+        u64 key;
+    };
+    std::vector<Range> ranges;
+    for (const Backing& backing : resident_ranges) {
+        const u64 key = AllocationKey(backing.memory);
+        const auto it = idle.find(key);
+        if (it == idle.end()) {
+            continue;
+        }
+        it->second = backing.memory;
+        ranges.push_back({backing.start, backing.end, key});
+    }
+    // Memory holding anything the GPU wrote stays: that data exists nowhere else.
+    for (const Range& range : ranges) {
+        if (IsRegionGpuModified(range.start << block_shift,
+                                (range.end - range.start) << block_shift)) {
+            idle.erase(range.key);
+        }
+    }
+    u64 freed = 0;
+    u64 unbound = 0;
+    for (const Range& range : ranges) {
+        if (!idle.contains(range.key)) {
+            continue;
+        }
+        const VAddr addr = range.start << block_shift;
+        const u64 size = (range.end - range.start) << block_shift;
+        // A migrated arena leaves its predecessors bound to the same memory.
+        for (const Buffer& arena : arenas) {
+            const u64 begin = std::max<u64>(addr, arena.cpu_addr);
+            const u64 end = std::min<u64>(addr + size, arena.cpu_addr + arena.size_bytes);
+            if (begin >= end) {
+                continue;
+            }
+            BindsForArena(&arena)->binds.push_back(vk::SparseMemoryBind{
+                .resourceOffset = begin - arena.cpu_addr,
+                .size = end - begin,
+            });
+        }
+        runtime.FillBuffer(bda_pagetable_buffer.get(), range.start * sizeof(vk::DeviceAddress),
+                           (range.end - range.start) * sizeof(vk::DeviceAddress), 0u);
+        memory_tracker->MarkRegionAsCpuModified(addr, size);
+        resident_ranges.Remove(range.start, range.end);
+        ++unbound;
+    }
+    if (unbound == 0) {
+        return 0;
+    }
+    // The next submission carries the unbind and waits for it; once the GPU has passed that
+    // submission nothing refers to the memory.
+    if (wait) {
+        scheduler.Finish();
+    }
+    const auto device = instance.GetDevice();
+    u64 count = 0;
+    std::vector<vk::DeviceMemory> to_free;
+    for (const auto& [key, memory] : idle) {
+        const auto it = arena_allocations.find(key);
+        if (it == arena_allocations.end() || !memory) {
+            continue;
+        }
+        if (wait) {
+            device.freeMemory(memory);
+        } else {
+            to_free.push_back(memory);
+        }
+        freed += it->second.size;
+        arena_memory_bytes -= it->second.size;
+        arena_allocations.erase(it);
+        ++count;
+    }
+    if (!to_free.empty()) {
+        scheduler.DeferOperation([device, to_free = std::move(to_free)] {
+            for (const auto memory : to_free) {
+                device.freeMemory(memory);
+            }
+        });
+    }
+    if (wait || freed >= 16_MB) {
+        LOG_WARNING(Render, "[vram] released {} idle buffer allocations ({} MB, {} ranges){}",
+                    count, freed >> 20, unbound, wait ? "" : " in the background");
+    }
+    return freed;
+}
+
 void BufferCache::SubmitPendingArenaBinds(Vulkan::SubmitInfo& info) {
     if (pending_binds.empty()) {
         return;
@@ -705,6 +881,9 @@ void BufferCache::SubmitPendingArenaBinds(Vulkan::SubmitInfo& info) {
 
     info.AddWait(signal_sema, signal_tick);
     auto submit_result = instance.GetGraphicsQueue().bindSparse(sparse_info);
+    if (submit_result == vk::Result::eErrorDeviceLost) {
+        Vulkan::ReportGpuFailure("sparse bind", submit_result);
+    }
     ASSERT_MSG(submit_result != vk::Result::eErrorDeviceLost, "Device lost during submit");
 
     pending_binds.clear();

@@ -12,6 +12,8 @@
 #include "core/debug_state.h"
 #include "core/emulator_settings.h"
 #include "core/emulator_state.h"
+#include "core/libraries/np/port_account.h"
+#include "core/libraries/pad/pad.h"
 #include "imgui/imgui_std.h"
 #include "imgui_internal.h"
 #include "options.h"
@@ -22,6 +24,12 @@
 #include "widget/memory_map.h"
 #include "widget/module_list.h"
 #include "widget/shader_list.h"
+
+#include <array>
+#include <chrono>
+#include <cstdlib>
+#include "input/input_handler.h"
+#include "video_core/perf_counters.h"
 
 extern std::unique_ptr<Vulkan::Presenter> presenter;
 
@@ -385,8 +393,257 @@ void L::SetupSettings() {
     DockBuilderFinish(dock_id);
 }
 
+static bool PerfPanelOpen();
+// nhlport: "Online account" window (port_account.h), opened from the Performance panel, or by
+// itself at start when an account server is set up and nobody is signed in.
+static bool show_account_window = false;
+
 bool L::ShouldKeepDrawing() {
-    return DebugState.IsShowingDebugMenuBar();
+    return DebugState.IsShowingDebugMenuBar() || PerfPanelOpen() || show_account_window;
+}
+
+// nhlport: in-game Performance panel (Home key). Live readout next to the settings that affect
+// it, so the effect of a change is visible straight away.
+namespace {
+// NHLPORT_PERF_PANEL=1 opens it at start (used by the unattended tests).
+bool show_perf_panel = [] {
+    const char* v = std::getenv("NHLPORT_PERF_PANEL");
+    return v && *v == '1';
+}();
+
+struct PerfReadout {
+    using Clock = std::chrono::steady_clock;
+    static constexpr int Window = 300; // game frames, about five seconds at 60 fps
+
+    std::array<float, Window> frame_ms{};
+    int next = 0;
+    int filled = 0;
+    s32 last_flip = 0;
+    Clock::time_point last_flip_time = Clock::now();
+
+    // Refreshed once a second.
+    Clock::time_point last_refresh = Clock::now();
+    s32 refresh_flip = 0;
+    u64 refresh_draws = 0;
+    float game_fps = 0.0f;
+    float draws_per_frame = 0.0f;
+    u64 vram_used = 0;
+    u64 vram_budget = 0;
+
+    void Update() {
+        const auto now = Clock::now();
+        const s32 flip = static_cast<s32>(DebugState.GetFrameNum());
+        if (flip != last_flip) {
+            // Several game frames can arrive between two overlay draws; spread the time.
+            const int frames = std::max(1, flip - last_flip);
+            const float ms =
+                std::chrono::duration<float, std::milli>(now - last_flip_time).count() / frames;
+            for (int i = 0; i < std::min(frames, Window); ++i) {
+                frame_ms[next] = ms;
+                next = (next + 1) % Window;
+                filled = std::min(filled + 1, Window);
+            }
+            last_flip = flip;
+            last_flip_time = now;
+        }
+        const float since = std::chrono::duration<float>(now - last_refresh).count();
+        if (since >= 1.0f) {
+            const u64 draws = VideoCore::Perf::draws.load(std::memory_order_relaxed);
+            const int frames = flip - refresh_flip;
+            game_fps = frames / since;
+            draws_per_frame = frames > 0 ? float(draws - refresh_draws) / frames : 0.0f;
+            refresh_flip = flip;
+            refresh_draws = draws;
+            last_refresh = now;
+            vram_used = presenter->GetVramUsed();
+            vram_budget = presenter->GetVramBudget();
+        }
+    }
+};
+PerfReadout perf_readout;
+
+struct ResolutionChoice {
+    const char* label;
+    u32 width;
+    u32 height;
+};
+constexpr std::array<ResolutionChoice, 5> resolution_choices = {{
+    {"1280 x 720", 1280, 720},
+    {"1600 x 900", 1600, 900},
+    {"1920 x 1080", 1920, 1080},
+    {"2560 x 1440", 2560, 1440},
+    {"3840 x 2160", 3840, 2160},
+}};
+constexpr std::array<const char*, 3> present_modes = {"Mailbox", "Fifo", "Immediate"};
+constexpr std::array<const char*, 3> present_mode_labels = {
+    "Mailbox (no tearing, lowest latency)", "Fifo (classic v-sync)", "Immediate (may tear)"};
+
+void DrawPerformancePanel() {
+    auto& r = perf_readout;
+    r.Update();
+
+    SetNextWindowPos(ImVec2(20.0f, 20.0f), ImGuiCond_FirstUseEver);
+    SetNextWindowSize(ImVec2(470.0f, 0.0f), ImGuiCond_FirstUseEver);
+    if (!Begin("Performance  (Home to close)", &show_perf_panel,
+               ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_NoDocking |
+                   ImGuiWindowFlags_NoNav)) {
+        End();
+        return;
+    }
+
+    // ---- Readout ----
+    float worst = 0.0f;
+    float sum = 0.0f;
+    int slow = 0;
+    for (int i = 0; i < r.filled; ++i) {
+        worst = std::max(worst, r.frame_ms[i]);
+        sum += r.frame_ms[i];
+        slow += r.frame_ms[i] > 20.0f;
+    }
+    const float avg = r.filled ? sum / r.filled : 0.0f;
+    SeparatorText("Now");
+    Text("Game frames: %.0f fps   (average %.1f ms, worst %.1f ms)", r.game_fps, avg, worst);
+    Text("Slow frames (over 20 ms) in the last %d: %d", r.filled, slow);
+    Text("Draw calls per frame: %.0f", r.draws_per_frame);
+    if (r.vram_budget) {
+        Text("Video memory: %.1f of %.1f GB", double(r.vram_used) / (1024.0 * 1024.0 * 1024.0),
+             double(r.vram_budget) / (1024.0 * 1024.0 * 1024.0));
+    }
+    // Plot in arrival order.
+    static std::array<float, PerfReadout::Window> ordered;
+    for (int i = 0; i < r.filled; ++i) {
+        ordered[i] = r.frame_ms[(r.next - r.filled + i + 2 * PerfReadout::Window) %
+                                PerfReadout::Window];
+    }
+    PlotLines("##frametimes", ordered.data(), r.filled, 0, "frame time, 0-50 ms", 0.0f, 50.0f,
+              ImVec2(-1.0f, 60.0f));
+
+    // ---- Applies immediately ----
+    SeparatorText("Applies immediately");
+    bool follow_rate = !EmulatorSettings.IsFlipRateIgnored();
+    if (Checkbox("Let the game choose 30 fps for replays and cutscenes", &follow_rate)) {
+        EmulatorSettings.SetFlipRateIgnored(!follow_rate);
+    }
+    TextDisabled("On: even 30 fps there, like the console. Off: 60 fps with occasional hitches.");
+
+    auto& fsr = presenter->GetFsrSettingsRef();
+    Checkbox("FSR upscaling", &fsr.enable);
+    BeginDisabled(!fsr.enable);
+    Checkbox("FSR sharpening (RCAS)", &fsr.use_rcas);
+    BeginDisabled(!fsr.use_rcas);
+    SliderFloat("Sharpening attenuation", &fsr.rcas_attenuation, 0.0f, 3.0f, "%.2f");
+    EndDisabled();
+    EndDisabled();
+
+    auto& pp = presenter->GetPPSettingsRef();
+    SliderFloat("Gamma", &pp.gamma, 0.1f, 2.0f, "%.2f");
+
+    const std::string current_mode = EmulatorSettings.GetPresentMode();
+    int mode_index = 0;
+    for (int i = 0; i < int(present_modes.size()); ++i) {
+        if (current_mode == present_modes[i]) {
+            mode_index = i;
+        }
+    }
+    if (Combo("Present mode", &mode_index, present_mode_labels.data(),
+              int(present_mode_labels.size()))) {
+        EmulatorSettings.SetPresentMode(present_modes[mode_index]);
+        presenter->RequestPresentModeReload();
+    }
+
+    SeparatorText("Online account");
+    TextUnformatted(PortAccount::StatusLine().c_str());
+    SameLine();
+    if (Button("Open account page")) {
+        show_account_window = true;
+    }
+
+    // Test autopilot (NHLPORT_AUTOPILOT sets the start values): taps Cross on a timer.
+    SeparatorText("Test autopilot");
+    bool autopilot = Libraries::Pad::AutopilotEnabled();
+    if (Checkbox("Autopilot (taps Cross)", &autopilot)) {
+        Libraries::Pad::SetAutopilotEnabled(autopilot);
+    }
+    BeginDisabled(!autopilot);
+    static constexpr std::array<const char*, 3> autopilot_modes = {"Menus only", "In-game only",
+                                                                   "Menus and in-game"};
+    int autopilot_mode = static_cast<int>(Libraries::Pad::GetAutopilotMode());
+    if (Combo("Autopilot acts in", &autopilot_mode, autopilot_modes.data(),
+              int(autopilot_modes.size()))) {
+        Libraries::Pad::SetAutopilotMode(static_cast<Libraries::Pad::AutopilotMode>(autopilot_mode));
+    }
+    EndDisabled();
+    TextDisabled("The game is now %s.",
+                 Libraries::Pad::AutopilotInMatch() ? "in a match" : "in menus");
+    if (const int left = Libraries::Pad::AutopilotYieldSecondsLeft(); autopilot && left > 0) {
+        TextColored(ImVec4(1.0f, 0.8f, 0.2f, 1.0f),
+                    "Paused: your controller is in use (resumes %d s after you stop).", left);
+    } else {
+        TextDisabled("Using your controller pauses it for 30 s.");
+    }
+
+    if (Button("Toggle fullscreen (F11)")) {
+        SDL_Event event;
+        SDL_memset(&event, 0, sizeof(event));
+        event.type = SDL_EVENT_TOGGLE_FULLSCREEN;
+        SDL_PushEvent(&event);
+    }
+
+    // ---- Needs a restart ----
+    SeparatorText("Applies after restarting the game");
+    const u32 cur_w = EmulatorSettings.GetInternalScreenWidth();
+    const u32 cur_h = EmulatorSettings.GetInternalScreenHeight();
+    static int res_index = -1;
+    static u32 start_w = cur_w;
+    static u32 start_h = cur_h;
+    if (res_index < 0) {
+        res_index = 0;
+        for (int i = 0; i < int(resolution_choices.size()); ++i) {
+            if (resolution_choices[i].width == cur_w && resolution_choices[i].height == cur_h) {
+                res_index = i;
+            }
+        }
+    }
+    if (BeginCombo("Internal resolution", resolution_choices[res_index].label)) {
+        for (int i = 0; i < int(resolution_choices.size()); ++i) {
+            if (Selectable(resolution_choices[i].label, i == res_index)) {
+                res_index = i;
+                EmulatorSettings.SetInternalScreenWidth(resolution_choices[i].width);
+                EmulatorSettings.SetInternalScreenHeight(resolution_choices[i].height);
+            }
+        }
+        EndCombo();
+    }
+    Text("Running at %u x %u.", start_w, start_h);
+    if (cur_w != start_w || cur_h != start_h) {
+        SameLine();
+        TextColored(ImVec4(1.0f, 0.8f, 0.2f, 1.0f), "Save, then restart to use %u x %u.", cur_w,
+                    cur_h);
+    }
+
+    // ---- Save ----
+    Separator();
+    static float saved_at = -10.0f;
+    static bool save_ok = true;
+    if (Button("Save as default")) {
+        EmulatorSettings.SetFsrEnabled(fsr.enable);
+        EmulatorSettings.SetRcasEnabled(fsr.use_rcas);
+        EmulatorSettings.SetRcasAttenuation(static_cast<int>(fsr.rcas_attenuation * 1000));
+        save_ok = EmulatorSettings.Save();
+        saved_at = static_cast<float>(GetTime());
+    }
+    SameLine();
+    if (GetTime() - saved_at < 3.0f) {
+        TextUnformatted(save_ok ? "Saved." : "Could not save the settings file.");
+    } else {
+        TextDisabled("Changes last until you quit unless saved.");
+    }
+    End();
+}
+} // namespace
+
+static bool PerfPanelOpen() {
+    return show_perf_panel;
 }
 
 void L::Draw() {
@@ -450,6 +707,19 @@ void L::Draw() {
             DrawSimple();
         }
         End();
+    }
+
+    if (IsKeyPressed(ImGuiKey_Home, false)) {
+        show_perf_panel ^= true;
+    }
+    if (show_perf_panel) {
+        DrawPerformancePanel();
+    }
+    if (PortAccount::ShouldOpenAtStart()) {
+        show_account_window = true;
+    }
+    if (show_account_window) {
+        PortAccount::DrawWindow(&show_account_window);
     }
 
     if (DebugState.IsShowingDebugMenuBar()) {

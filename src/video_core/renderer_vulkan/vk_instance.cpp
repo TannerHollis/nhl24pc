@@ -2,6 +2,8 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <algorithm>
+#include <array>
+#include <atomic>
 #include <cstdlib>
 #include <optional>
 #include <boost/container/static_vector.hpp>
@@ -15,6 +17,8 @@
 #include "imgui/renderer/imgui_core.h"
 #include "sdl_window.h"
 #include "video_core/renderer_vulkan/liverpool_to_vk.h"
+#include "video_core/renderer_vulkan/vk_compute_pipeline.h"
+#include "video_core/renderer_vulkan/vk_graphics_pipeline.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
 #include "video_core/renderer_vulkan/vk_platform.h"
 
@@ -205,6 +209,110 @@ std::string Instance::GetDriverVersionName() {
     return GetReadableVersion(version);
 }
 
+namespace {
+
+const Instance* failure_instance{};
+
+struct CrashMarker {
+    u64 seq;
+    const void* pipeline;
+    bool compute;
+    std::array<u32, 4> args; ///< draw: indices, instances, indexed, indirect; dispatch: x, y, z
+};
+std::array<CrashMarker, 16384> crash_markers{};
+std::atomic<u64> crash_marker_seq{0};
+
+std::string DescribeCrashMarker(u64 seq) {
+    const CrashMarker marker = crash_markers[seq % crash_markers.size()];
+    if (marker.seq != seq || !marker.pipeline) {
+        return "(overwritten)";
+    }
+    if (marker.compute) {
+        return fmt::format("compute dispatch {}x{}x{}{}", marker.args[0], marker.args[1],
+                           marker.args[2], marker.args[3] ? " (indirect)" : "");
+    }
+    const auto* pipeline = static_cast<const GraphicsPipeline*>(marker.pipeline);
+    const auto& key = pipeline->GetGraphicsKey();
+    std::string stages;
+    for (const u64 hash : key.stage_hashes) {
+        if (hash != 0) {
+            stages += fmt::format(" {:#x}", hash);
+        }
+    }
+    return fmt::format("draw of {} {} x {} instances{}, graphics pipeline {:#x}, shader stages{}",
+                       marker.args[0], marker.args[2] ? "indices" : "vertices", marker.args[1],
+                       marker.args[3] ? " (indirect, counts are the limits)" : "",
+                       std::hash<GraphicsPipelineKey>{}(key), stages);
+}
+
+} // Anonymous namespace
+
+void ReportGpuFailure(const char* where, vk::Result result) {
+    static std::atomic_flag reported = ATOMIC_FLAG_INIT;
+    if (failure_instance && !reported.test_and_set()) {
+        failure_instance->LogGpuFailure(where, result);
+    }
+}
+
+void Instance::SetCrashMarker(vk::CommandBuffer cmdbuf, const void* pipeline, bool compute,
+                              std::array<u32, 4> args) const {
+    if (!nv_checkpoints) {
+        return;
+    }
+    const u64 seq = crash_marker_seq.fetch_add(1, std::memory_order_relaxed) + 1;
+    crash_markers[seq % crash_markers.size()] = {seq, pipeline, compute, args};
+    VULKAN_HPP_DEFAULT_DISPATCHER.vkCmdSetCheckpointNV(
+        static_cast<VkCommandBuffer>(cmdbuf), reinterpret_cast<const void*>(seq));
+}
+
+void Instance::LogGpuFailure(const char* where, vk::Result result) const {
+    const auto [used, budget] = QueryMemoryUsage();
+    LOG_CRITICAL(Render_Vulkan, "[gpu-failure] {} at {}; VRAM {} MB used of {} MB budget",
+                 vk::to_string(result), where, used >> 20, budget >> 20);
+    if (result != vk::Result::eErrorDeviceLost) {
+        return;
+    }
+    const VkDevice dev = static_cast<VkDevice>(*device);
+    if (nv_checkpoints) {
+        const VkQueue queue = static_cast<VkQueue>(graphics_queue);
+        u32 count = 0;
+        VULKAN_HPP_DEFAULT_DISPATCHER.vkGetQueueCheckpointDataNV(queue, &count, nullptr);
+        std::vector<VkCheckpointDataNV> data(count, {VK_STRUCTURE_TYPE_CHECKPOINT_DATA_NV});
+        VULKAN_HPP_DEFAULT_DISPATCHER.vkGetQueueCheckpointDataNV(queue, &count, data.data());
+        LOG_CRITICAL(Render_Vulkan, "[gpu-failure] {} checkpoints, last recorded marker {}", count,
+                     crash_marker_seq.load());
+        for (u32 i = 0; i < count; ++i) {
+            const u64 seq = reinterpret_cast<u64>(data[i].pCheckpointMarker);
+            LOG_CRITICAL(Render_Vulkan, "[gpu-failure] stage {} reached marker {}: {}",
+                         vk::to_string(vk::PipelineStageFlagBits(data[i].stage)), seq,
+                         DescribeCrashMarker(seq));
+        }
+    }
+    if (device_fault) {
+        VkDeviceFaultCountsEXT counts{VK_STRUCTURE_TYPE_DEVICE_FAULT_COUNTS_EXT};
+        VULKAN_HPP_DEFAULT_DISPATCHER.vkGetDeviceFaultInfoEXT(dev, &counts, nullptr);
+        counts.vendorBinarySize = 0;
+        std::vector<VkDeviceFaultAddressInfoEXT> addresses(counts.addressInfoCount);
+        std::vector<VkDeviceFaultVendorInfoEXT> vendor(counts.vendorInfoCount);
+        VkDeviceFaultInfoEXT info{VK_STRUCTURE_TYPE_DEVICE_FAULT_INFO_EXT};
+        info.pAddressInfos = addresses.data();
+        info.pVendorInfos = vendor.data();
+        VULKAN_HPP_DEFAULT_DISPATCHER.vkGetDeviceFaultInfoEXT(dev, &counts, &info);
+        LOG_CRITICAL(Render_Vulkan, "[gpu-failure] driver says: '{}', {} addresses, {} codes",
+                     info.description, counts.addressInfoCount, counts.vendorInfoCount);
+        for (u32 i = 0; i < counts.addressInfoCount; ++i) {
+            LOG_CRITICAL(Render_Vulkan, "[gpu-failure] address type {} at {:#x} (precision {:#x})",
+                         static_cast<int>(addresses[i].addressType), addresses[i].reportedAddress,
+                         addresses[i].addressPrecision);
+        }
+        for (u32 i = 0; i < counts.vendorInfoCount; ++i) {
+            LOG_CRITICAL(Render_Vulkan, "[gpu-failure] vendor '{}' code {:#x} data {:#x}",
+                         vendor[i].description, vendor[i].vendorFaultCode,
+                         vendor[i].vendorFaultData);
+        }
+    }
+}
+
 bool Instance::CreateDevice() {
     const vk::StructureChain feature_chain = physical_device.getFeatures2<
         vk::PhysicalDeviceFeatures2, vk::PhysicalDeviceVulkan11Features,
@@ -214,7 +322,8 @@ bool Instance::CreateDevice() {
         vk::PhysicalDevicePrimitiveTopologyListRestartFeaturesEXT,
         vk::PhysicalDeviceShaderAtomicFloat2FeaturesEXT,
         vk::PhysicalDeviceWorkgroupMemoryExplicitLayoutFeaturesKHR,
-        vk::PhysicalDeviceImage2DViewOf3DFeaturesEXT, vk::PhysicalDeviceShaderClockFeaturesKHR>();
+        vk::PhysicalDeviceImage2DViewOf3DFeaturesEXT, vk::PhysicalDeviceShaderClockFeaturesKHR,
+        vk::PhysicalDeviceFaultFeaturesEXT>();
     features = feature_chain.get().features;
 
     const vk::StructureChain properties_chain = physical_device.getProperties2<
@@ -233,7 +342,7 @@ bool Instance::CreateDevice() {
         return false;
     }
 
-    boost::container::static_vector<const char*, 32> enabled_extensions;
+    boost::container::static_vector<const char*, 48> enabled_extensions;
     const auto add_extension = [&](std::string_view extension) -> bool {
         const auto result =
             std::find_if(available_extensions.begin(), available_extensions.end(),
@@ -358,6 +467,9 @@ bool Instance::CreateDevice() {
         LOG_INFO(Render_Vulkan, "- shaderSubgroupClock: {}",
                  shader_clock_features.shaderSubgroupClock);
     }
+    device_fault = add_extension(VK_EXT_DEVICE_FAULT_EXTENSION_NAME) &&
+                   feature_chain.get<vk::PhysicalDeviceFaultFeaturesEXT>().deviceFault;
+    nv_checkpoints = add_extension(VK_NV_DEVICE_DIAGNOSTIC_CHECKPOINTS_EXTENSION_NAME);
     const bool calibrated_timestamps =
         TRACY_GPU_ENABLED ? add_extension(VK_EXT_CALIBRATED_TIMESTAMPS_EXTENSION_NAME) : false;
 
@@ -569,6 +681,9 @@ bool Instance::CreateDevice() {
         vk::PhysicalDeviceShaderClockFeaturesKHR{
             .shaderSubgroupClock = shader_clock_features.shaderSubgroupClock,
         },
+        vk::PhysicalDeviceFaultFeaturesEXT{
+            .deviceFault = true,
+        },
     };
 
     if (!custom_border_color) {
@@ -619,6 +734,9 @@ bool Instance::CreateDevice() {
     }
     if (!shader_clock) {
         device_chain.unlink<vk::PhysicalDeviceShaderClockFeaturesKHR>();
+    }
+    if (!device_fault) {
+        device_chain.unlink<vk::PhysicalDeviceFaultFeaturesEXT>();
     }
 
     auto [device_result, dev] = physical_device.createDeviceUnique(device_chain.get());
@@ -678,6 +796,9 @@ bool Instance::CreateDevice() {
     }
 
     CreateAllocator();
+    failure_instance = this;
+    LOG_INFO(Render_Vulkan, "[gpu-failure] logging ready: device fault {}, checkpoints {}",
+             device_fault, nv_checkpoints);
     return true;
 }
 
@@ -746,6 +867,18 @@ std::pair<u64, u64> Instance::QueryMemoryUsage() const {
         }
     }
     return {used, total};
+}
+
+std::pair<u64, u64> Instance::QueryAllocatorBytes() const {
+    std::array<VmaBudget, VK_MAX_MEMORY_HEAPS> budgets{};
+    vmaGetHeapBudgets(allocator, budgets.data());
+    u64 allocated = 0;
+    u64 reserved = 0;
+    for (const size_t heap : valid_heaps) {
+        allocated += budgets[heap].statistics.allocationBytes;
+        reserved += budgets[heap].statistics.blockBytes;
+    }
+    return {allocated, reserved};
 }
 
 void Instance::CollectPhysicalMemoryInfo() {

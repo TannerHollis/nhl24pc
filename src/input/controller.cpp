@@ -411,8 +411,12 @@ bool GameControllers::RouteGamepadEvent(const SDL_Event& event) {
 }
 
 u8 GameControllers::GetGamepadIndexFromJoystickId(SDL_JoystickID id) {
+    // Events can still arrive for a gamepad SDL has already closed (switched off or unplugged
+    // mid-startup); report "no slot" instead of asserting.
     auto g = SDL_GetGamepadFromID(id);
-    ASSERT(g != nullptr);
+    if (g == nullptr) {
+        return -1;
+    }
     for (int i = 0; i < 5; i++) {
         if (controllers[i]->m_sdl_gamepad == g) {
             return i;

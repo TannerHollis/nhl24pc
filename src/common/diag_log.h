@@ -32,6 +32,7 @@ namespace Diag {
 namespace C {
 inline std::atomic<u64> guest_gfx_submits{0};   ///< Liverpool::SubmitGfx (game command buffers)
 inline std::atomic<u64> guest_asc_submits{0};   ///< Liverpool::SubmitAsc (compute queues)
+inline std::atomic<u64> real_render_passes{0};  ///< vkCmdBeginRendering calls actually issued
 inline std::atomic<u64> render_passes{0};       ///< Rasterizer::BeginRendering calls
 inline std::atomic<u64> pipeline_compiles{0};   ///< graphics + compute pipelines created
 inline std::atomic<u64> pipeline_compile_ns{0}; ///< time spent creating them (GPU thread)

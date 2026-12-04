@@ -7,6 +7,7 @@
 #include "common/logging/log.h"
 #include "core/emulator_settings.h"
 #include "core/libraries/libs.h"
+#include "core/libraries/pad/pad.h"
 #include "core/libraries/system/userservice.h"
 #include "core/libraries/videoout/driver.h"
 #include "core/libraries/videoout/video_out.h"
@@ -143,6 +144,7 @@ s32 PS4_SYSV_ABI sceVideoOutSetFlipRate(s32 handle, s32 rate) {
     LOG_TRACE(Lib_VideoOut, "called");
     Diag::Eventf("videoout", "sceVideoOutSetFlipRate {} (0 = 60 Hz, 1 = 30 Hz, 2 = 20 Hz)", rate);
     driver->GetPort(handle)->flip_rate = rate;
+    Libraries::Pad::AutopilotNoteFlipRate(rate);
     return ORBIS_OK;
 }
 

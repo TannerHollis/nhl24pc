@@ -401,6 +401,17 @@ private:
     }
 
     void GarbageCollectImages();
+
+    /// nhlport: a brand-new tiled image about to be rendered to has nothing worth uploading;
+    /// marks it clean (colour images are zeroed) and returns true when the upload was skipped.
+    bool SkipFreshTargetUpload(Image& image);
+
+    /// nhlport: when device memory nears the budget, evicts everything it can, waits for the
+    /// GPU and releases it. Called between guest frames only.
+    void RelieveMemoryPressure();
+
+    /// nhlport: logs what is holding device memory.
+    void LogMemoryBreakdown(const char* why, u64 used, u64 budget);
     void GarbageCollectSamplers();
 
     /// Remembers an image left alive beside a newer image at the same address.
@@ -424,6 +435,8 @@ private:
     TileManager tile_manager;
     absl::flat_hash_map<u64, SamplerId> samplers;
     absl::flat_hash_set<ImageId> download_images;
+    /// nhlport: bytes of the image being looked up that live GPU-rendered images cover.
+    u64 find_gpu_owned_bytes{};
     std::mutex stale_aliases_mutex;
     absl::flat_hash_set<ImageId> stale_aliases;
     u64 total_used_memory = 0;
@@ -435,6 +448,9 @@ private:
     u64 pressure_gc_samplers = 0;
     u64 critical_gc_samplers = 0;
     u64 gc_tick = 0;
+    u64 next_brake_tick = 0;
+    u64 next_report_tick = 0;
+    u64 last_report_used = 0;
     Common::LRUCache<Image> image_lru_cache;
     Common::LRUCache<Sampler> sampler_lru_cache;
     const bool readback_linear_images;

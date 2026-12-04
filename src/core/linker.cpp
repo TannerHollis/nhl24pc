@@ -25,6 +25,7 @@
 #include "core/libraries/sysmodule/sysmodule_internal.h"
 #include "core/linker.h"
 #include "core/memory.h"
+#include "core/signals.h"
 #include "core/tls.h"
 #include "ipc/ipc.h"
 
@@ -92,6 +93,7 @@ void Linker::Execute(const std::vector<std::string>& args) {
 
     // Relocate all modules
     RelocateAllImports();
+    ArmGuestBreakpoints(module->GetBaseAddress());
 
     // libkernel entry is responsible for initializing malloc-related elements of libSceLibcInternal
     // this is done through calling _malloc_init, and sceLibcInternalMemoryMutexEnable.

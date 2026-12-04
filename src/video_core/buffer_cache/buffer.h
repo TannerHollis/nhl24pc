@@ -148,6 +148,12 @@ struct StreamBuffer : public Buffer {
     }
 
     /// Maps and commits a memory region with user provided data
+    /// nhlport: number of times writing restarted at the beginning; offsets handed out before
+    /// the latest restart may be overwritten.
+    [[nodiscard]] u32 Wraps() const noexcept {
+        return wraps;
+    }
+
     u64 Copy(auto src, size_t size, size_t alignment = 0) {
         const auto [data, offset] = Map(size, alignment);
         ASSERT_MSG(data, "Failed to copy {:#x} bytes", size);
@@ -179,6 +185,7 @@ private:
     Vulkan::Scheduler& scheduler;
     vk::DeviceSize non_coherent_atom_size{};
     u64 offset{};
+    u32 wraps{}; ///< nhlport: times the write position went back to the start
     u64 mapped_size{};
     u64 last_tick{};
     std::vector<Watch> current_watches;

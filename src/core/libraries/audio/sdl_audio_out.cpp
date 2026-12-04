@@ -74,6 +74,12 @@ public:
 
     void Output(void* ptr) override {
         if (!stream || !internal_buffer || !convert) [[unlikely]] {
+            // No device: the samples go nowhere, but the call still takes one buffer's worth of
+            // time, as the hardware's does. Returning at once let audio threads spin, one of them
+            // while holding a lock other subsystems wait on (voice chat, minutes at a time).
+            if (period_us != 0) {
+                HandleTiming(Kernel::sceKernelGetProcessTime());
+            }
             return;
         }
 

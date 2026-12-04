@@ -3,6 +3,11 @@
 
 #pragma once
 
+#include <atomic>
+#include <condition_variable>
+#include <filesystem>
+#include <mutex>
+#include <thread>
 #include <variant>
 #include <tsl/robin_map.h>
 #include "shader_recompiler/profile.h"
@@ -37,6 +42,10 @@ namespace Vulkan {
 // nhlport perf statistics: pipelines/shaders compiled so far (read by the flip statistics log).
 u64 NumPipelinesCompiled();
 u64 NumShadersCompiled();
+
+// nhlport: writes the VkPipelineCache blob now; called on shutdown because the renderer is not
+// always torn down cleanly.
+void FlushPipelineCacheBlob();
 
 class Instance;
 class Scheduler;
@@ -118,6 +127,13 @@ private:
                                    Shader::Backend::Bindings& binding);
     const Shader::RuntimeInfo& BuildRuntimeInfo(Shader::HwStage stage, Shader::SwStage l_stage);
 
+public:
+    void SaveVkPipelineCacheBlob(const char* reason);
+
+private:
+    void CreateVkPipelineCache();
+    void BlobSaverLoop(std::stop_token stoken);
+
     [[nodiscard]] bool IsPipelineCacheDirty() const {
         return num_new_pipelines > 0;
     }
@@ -142,6 +158,15 @@ private:
     GraphicsPipelineKey graphics_key{};
     ComputePipelineKey compute_key{};
     u32 num_new_pipelines{}; // new pipelines added to the cache since the game start
+
+    // nhlport: VkPipelineCache blob persisted across runs and executable names.
+    std::filesystem::path vk_blob_path{};
+    std::mutex vk_blob_save_mutex;
+    u64 vk_blob_saved_hash{};
+    std::atomic<u64> vk_blob_saved_pipelines{};
+    std::mutex vk_blob_cv_mutex;
+    std::condition_variable_any vk_blob_cv;
+    std::jthread vk_blob_saver;
 
     // Only if Config::collectShadersForDebug()
     tsl::robin_map<vk::ShaderModule,

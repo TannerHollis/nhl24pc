@@ -368,4 +368,21 @@ int PS4_SYSV_ABI Func_89C9237E393DA243();
 int PS4_SYSV_ABI Func_EF103E845B6F0420();
 
 void RegisterLib(Core::Loader::SymbolsResolver* sym);
+
+// nhlport: test autopilot (taps Cross on a timer). Defaults come from NHLPORT_AUTOPILOT /
+// NHLPORT_AUTOPILOT_DELAY; the Performance panel (Home) can switch it and its mode at runtime.
+enum class AutopilotMode : int { MenusOnly = 0, InGameOnly = 1, Both = 2 };
+bool AutopilotEnabled();
+void SetAutopilotEnabled(bool enabled);
+AutopilotMode GetAutopilotMode();
+void SetAutopilotMode(AutopilotMode mode);
+/// True while the game asks for 60 Hz after having shown its 30 Hz front end (a match).
+bool AutopilotInMatch();
+/// Called by sceVideoOutSetFlipRate: the game runs its menus at 30 Hz and matches at 60 Hz.
+void AutopilotNoteFlipRate(s32 rate);
+/// steady_clock milliseconds when the game first showed its 30 Hz front end (0 = not yet).
+s64 GameFrontEndShownAtMs();
+/// Seconds the autopilot stays paused because the real controller was used (0 = not paused).
+/// Any real button, stick or trigger input pauses it for 30 s, so picking up the pad takes over.
+int AutopilotYieldSecondsLeft();
 } // namespace Libraries::Pad

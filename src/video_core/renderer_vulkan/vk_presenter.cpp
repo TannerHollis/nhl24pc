@@ -620,6 +620,9 @@ Frame* Presenter::PrepareLastFrame() {
         if (result == vk::Result::eTimeout) {
             continue;
         }
+        if (result == vk::Result::eErrorDeviceLost) {
+            ReportGpuFailure("frame fence", result);
+        }
         ASSERT_MSG(result != vk::Result::eErrorDeviceLost,
                    "Device lost during waiting for a frame");
     }
@@ -871,6 +874,16 @@ void Presenter::Present(Frame* frame, bool is_reusing_frame, bool is_game_frame)
 
     // Recreate the swapchain if the window was resized.
     if (window.GetWidth() != swapchain.GetWidth() || window.GetHeight() != swapchain.GetHeight()) {
+        swapchain.Recreate(window.GetWidth(), window.GetHeight());
+    }
+    if (present_mode_reload.exchange(false, std::memory_order_relaxed)) {
+        // nhlport: present mode changed from the Performance panel.
+        const auto idle = instance.GetDevice().waitIdle();
+        if (idle != vk::Result::eSuccess) {
+            LOG_WARNING(Render_Vulkan, "waitIdle before present mode change: {}",
+                        vk::to_string(idle));
+        }
+        swapchain.ReloadPresentMode();
         swapchain.Recreate(window.GetWidth(), window.GetHeight());
     }
 
@@ -1139,6 +1152,9 @@ Frame* Presenter::GetRenderFrame() {
 
     // Wait for the presentation to be finished so all frame resources are free
     while (wait() != vk::Result::eSuccess) {
+        if (result == vk::Result::eErrorDeviceLost) {
+            ReportGpuFailure("frame fence", result);
+        }
         ASSERT_MSG(result != vk::Result::eErrorDeviceLost,
                    "Device lost during waiting for a frame");
         // Retry if the waiting times out

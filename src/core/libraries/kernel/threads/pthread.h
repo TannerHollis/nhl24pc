@@ -72,6 +72,7 @@ struct PthreadMutex {
     PthreadMutexFlags m_flags;
     TimedMutex m_lock;
     std::string name;
+    std::chrono::steady_clock::time_point m_acquired{};
 
     [[nodiscard]] PthreadMutexType Type() const noexcept {
         return static_cast<PthreadMutexType>(m_flags & PthreadMutexFlags::TypeMask);

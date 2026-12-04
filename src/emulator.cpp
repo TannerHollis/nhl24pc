@@ -49,6 +49,7 @@
 #include "emulator.h"
 #include "video_core/cache_storage.h"
 #include "video_core/renderdoc.h"
+#include "video_core/renderer_vulkan/vk_pipeline_cache.h"
 
 #ifdef _WIN32
 #include <WinSock2.h>
@@ -95,6 +96,7 @@ void Emulator::Shutdown() {
     Diag::Shutdown("shutdown");
     Common::Log::Flush();
     Libraries::SaveData::Backup::StopThread();
+    Vulkan::FlushPipelineCacheBlob();
     Storage::DataBase::Instance().Close();
     play_time_thread.request_stop();
     if (play_time_thread.joinable()) {

@@ -13,6 +13,9 @@
 // nhlport: cheap global counters read by the periodic frame statistics (videoout driver).
 namespace VideoCore::Perf {
 
+/// Bumped whenever the GPU thread writes guest memory or signals progress the guest can observe
+/// (label/fence writes, interrupts, readbacks); stream-buffer copy reuse ends at each bump.
+inline std::atomic<u32> gpu_signals{0};
 inline std::atomic<u64> gpu_waits{0};      ///< Scheduler::Finish calls (CPU waited for the GPU)
 inline std::atomic<u64> readback_calls{0}; ///< BufferCache::DownloadMemory with data
 inline std::atomic<u64> readback_bytes{0}; ///< bytes copied GPU -> CPU by readbacks

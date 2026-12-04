@@ -4,6 +4,7 @@
 #pragma once
 
 #include <memory>
+#include <atomic>
 #include <mutex>
 #include <core/libraries/system/userservice.h>
 #include "common/types.h"
@@ -30,6 +31,9 @@ constexpr int ORBIS_AUDIO_IN_SILENT_STATE_UNABLE_FORMAT = 0x00000008;
 struct PortIn {
     std::mutex mutex;
     std::unique_ptr<PortInBackend> impl{};
+    // Whether the port has a capture device, fixed at open. Read without the mutex, which a
+    // reading thread holds almost continuously (sceAudioInInput waits for samples under it).
+    std::atomic<bool> device_available{false};
     OrbisAudioInType type;
     OrbisAudioInParamFormat format;
 

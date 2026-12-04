@@ -430,8 +430,10 @@ void WindowSDL::OnGamepadEvent(const SDL_Event* event) {
     // as it would break the entire touchpad handling
     // You can still bind other things to it though
     if (event->gbutton.button == SDL_GAMEPAD_BUTTON_TOUCHPAD) {
-        controllers[controllers.GetGamepadIndexFromJoystickId(event->gbutton.which)]->Button(
-            OrbisPadButtonDataOffset::TouchPad, input_down);
+        const u8 pad = controllers.GetGamepadIndexFromJoystickId(event->gbutton.which);
+        if (pad < 5) {
+            controllers[pad]->Button(OrbisPadButtonDataOffset::TouchPad, input_down);
+        }
         return;
     }
 
@@ -459,10 +461,12 @@ void WindowSDL::OnGamepadEvent(const SDL_Event* event) {
     case SDL_EVENT_GAMEPAD_TOUCHPAD_DOWN:
     case SDL_EVENT_GAMEPAD_TOUCHPAD_UP:
     case SDL_EVENT_GAMEPAD_TOUCHPAD_MOTION:
-        controllers[controllers.GetGamepadIndexFromJoystickId(event->gtouchpad.which)]
-            ->SetTouchpadState(event->gtouchpad.finger,
-                               event->type != SDL_EVENT_GAMEPAD_TOUCHPAD_UP, event->gtouchpad.x,
-                               event->gtouchpad.y);
+        gamepad = controllers.GetGamepadIndexFromJoystickId(event->gtouchpad.which);
+        if (gamepad < 5) {
+            controllers[gamepad]->SetTouchpadState(event->gtouchpad.finger,
+                                                   event->type != SDL_EVENT_GAMEPAD_TOUCHPAD_UP,
+                                                   event->gtouchpad.x, event->gtouchpad.y);
+        }
         return;
     default:
         break;

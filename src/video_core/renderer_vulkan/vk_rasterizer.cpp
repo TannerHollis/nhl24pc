@@ -16,7 +16,11 @@
 #include "video_core/renderer_vulkan/liverpool_to_vk.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
 #include "video_core/renderer_vulkan/vk_pipeline_cache.h"
+#include <array>
+#include <chrono>
 #include <cstdlib>
+#include <string>
+#include <fmt/format.h>
 #include "video_core/perf_counters.h"
 #include "video_core/renderer_vulkan/vk_rasterizer.h"
 #include "video_core/renderer_vulkan/vk_runtime.h"
@@ -59,6 +63,74 @@ Rasterizer::Rasterizer(const Instance& instance_, Scheduler& scheduler_, Runtime
 }
 
 Rasterizer::~Rasterizer() = default;
+
+// nhlport diagnostics: where a draw call's CPU time goes on the GPU command thread.
+namespace {
+enum DrawPart : u32 {
+    PartPipeline,
+    PartRenderState,
+    PartBuffers,
+    PartTextures,
+    PartDma,
+    PartTargets,
+    PartVertex,
+    PartDescriptors,
+    PartRecord,
+    PartCompute,
+    PartCount
+};
+struct DrawProfile {
+    std::array<u64, PartCount> ns{};
+    u64 draws = 0;
+    u64 dispatches = 0;
+    u64 flips = 0;
+    bool enabled = [] {
+        // Opt-in: the per-stage clock reads cost about 5% of a draw.
+        const char* v = std::getenv("NHLPORT_DRAWPROF");
+        return v && *v == '1';
+    }();
+} draw_profile;
+
+struct DrawLap {
+    std::chrono::steady_clock::time_point last =
+        draw_profile.enabled ? std::chrono::steady_clock::now()
+                             : std::chrono::steady_clock::time_point{};
+    void Mark(DrawPart part) {
+        if (!draw_profile.enabled) {
+            return;
+        }
+        const auto now = std::chrono::steady_clock::now();
+        draw_profile.ns[part] +=
+            std::chrono::duration_cast<std::chrono::nanoseconds>(now - last).count();
+        last = now;
+    }
+};
+
+void ReportDrawProfile() {
+    auto& p = draw_profile;
+    if (!p.enabled || ++p.flips < 1800) {
+        return;
+    }
+    static constexpr std::array<const char*, PartCount> names = {
+        "pipeline lookup", "render state",  "buffers",     "textures",     "dma sync",
+        "render targets",  "vertex/index",  "descriptors", "record draw",  "compute dispatches"};
+    u64 total = 0;
+    for (const u64 ns : p.ns) {
+        total += ns;
+    }
+    std::string parts;
+    for (u32 i = 0; i < PartCount; ++i) {
+        parts += fmt::format(" | {} {:.2f}", names[i], double(p.ns[i]) / 1e6 / p.flips);
+    }
+    LOG_WARNING(Render, "[drawprof] {} draws + {} dispatches per frame, {:.2f} ms per frame, "
+                "{:.2f} us per draw; ms per frame{}",
+                p.draws / p.flips, p.dispatches / p.flips, double(total) / 1e6 / p.flips,
+                p.draws ? double(total - p.ns[PartCompute]) / 1e3 / p.draws : 0.0, parts);
+    p.ns.fill(0);
+    p.draws = p.dispatches = p.flips = 0;
+}
+DrawLap* current_lap = nullptr;
+} // namespace
 
 bool Rasterizer::FilterDraw() {
     const auto& regs = liverpool->regs;
@@ -222,24 +294,33 @@ void Rasterizer::Draw(bool is_indexed, u32 index_offset) {
         return;
     }
 
+    DrawLap lap;
+    ++draw_profile.draws;
     const auto& regs = liverpool->regs;
     const GraphicsPipeline* pipeline = pipeline_cache.GetGraphicsPipeline();
+    lap.Mark(PartPipeline);
     if (!pipeline) {
         VideoCore::Perf::draw_skip_pipeline.fetch_add(1, std::memory_order_relaxed);
         return;
     }
 
     PrepareRenderState(pipeline);
-    if (!BindResources(pipeline)) {
+    lap.Mark(PartRenderState);
+    current_lap = &lap;
+    const bool bound = BindResources(pipeline);
+    current_lap = nullptr;
+    if (!bound) {
         VideoCore::Perf::draw_skip_bind.fetch_add(1, std::memory_order_relaxed);
         return;
     }
     const auto state = BeginRendering(pipeline);
+    lap.Mark(PartTargets);
 
     BindVertexBuffers(pipeline);
     if (is_indexed) {
         BindIndexBuffer(index_offset);
     }
+    lap.Mark(PartVertex);
 
     if (needs_barrier) {
         runtime.FlushBarriers();
@@ -247,6 +328,7 @@ void Rasterizer::Draw(bool is_indexed, u32 index_offset) {
 
     pipeline->BindResources(set_writes, push_data);
     UpdateDynamicState(pipeline, is_indexed);
+    lap.Mark(PartDescriptors);
     scheduler.BeginRendering(state);
 
     const auto& vs_info = pipeline->GetStage(Shader::SwStage::Vertex);
@@ -255,6 +337,9 @@ void Rasterizer::Draw(bool is_indexed, u32 index_offset) {
 
     const auto cmdbuf = scheduler.CommandBuffer();
     cmdbuf.bindPipeline(vk::PipelineBindPoint::eGraphics, pipeline->Handle());
+    instance.SetCrashMarker(cmdbuf, pipeline, false,
+                            {regs.num_indices, regs.num_instances.NumInstances(),
+                             u32(is_indexed), 0u});
 
     if (is_indexed) {
         cmdbuf.drawIndexed(regs.num_indices, regs.num_instances.NumInstances(), 0,
@@ -264,6 +349,7 @@ void Rasterizer::Draw(bool is_indexed, u32 index_offset) {
                     instance_offset);
     }
     DebugState.IncDrawCall();
+    lap.Mark(PartRecord);
 
     if (VideoCore::Perf::draw_trace.load(std::memory_order_relaxed)) {
         LogDrawTrace(is_indexed ? "drawi" : "draw", pipeline,
@@ -330,6 +416,7 @@ void Rasterizer::DrawIndirect(bool is_indexed, VAddr arg_address, u32 offset, u3
 
     const auto cmdbuf = scheduler.CommandBuffer();
     cmdbuf.bindPipeline(vk::PipelineBindPoint::eGraphics, pipeline->Handle());
+    instance.SetCrashMarker(cmdbuf, pipeline, false, {max_count, 0u, u32(is_indexed), 1u});
 
     if (is_indexed) {
         ASSERT(sizeof(VkDrawIndexedIndirectCommand) == stride);
@@ -362,6 +449,13 @@ void Rasterizer::DrawIndirect(bool is_indexed, VAddr arg_address, u32 offset, u3
 void Rasterizer::DispatchDirect() {
     VideoCore::Perf::dispatches.fetch_add(1, std::memory_order_relaxed);
     RENDERER_TRACE;
+    struct Scope {
+        DrawLap lap;
+        ~Scope() {
+            ++draw_profile.dispatches;
+            lap.Mark(PartCompute);
+        }
+    } dispatch_scope;
 
     scheduler.PopPendingOperations();
 
@@ -394,6 +488,8 @@ void Rasterizer::DispatchDirect() {
 
     const auto cmdbuf = scheduler.CommandBuffer();
     cmdbuf.bindPipeline(vk::PipelineBindPoint::eCompute, pipeline->Handle());
+    instance.SetCrashMarker(cmdbuf, pipeline, true,
+                            {cs_program.dim_x, cs_program.dim_y, cs_program.dim_z, 0u});
     cmdbuf.dispatch(cs_program.dim_x, cs_program.dim_y, cs_program.dim_z);
     DebugState.IncDispatch();
 
@@ -447,6 +543,7 @@ void Rasterizer::DispatchIndirect(VAddr address, u32 offset, u32 size) {
 
     const auto cmdbuf = scheduler.CommandBuffer();
     cmdbuf.bindPipeline(vk::PipelineBindPoint::eCompute, pipeline->Handle());
+    instance.SetCrashMarker(cmdbuf, pipeline, true, {0u, 0u, 0u, 1u});
     cmdbuf.dispatchIndirect(buffer->Handle(), base);
     DebugState.IncDispatch();
 
@@ -471,7 +568,27 @@ void Rasterizer::Finish() {
 void Rasterizer::OnSubmit() {
     buffer_cache.TickFrame();
     texture_cache.ProcessDownloadImages();
+}
+
+// nhlport: OnSubmit only runs once the command processor has drained every queue, which in
+// NHL 24 happens every few seconds. The cleanup has to keep up with each frame.
+#ifdef NHLPORT_PGO_GEN
+extern "C" int __llvm_profile_write_file(void);
+#endif
+
+void Rasterizer::OnFlip() {
+#ifdef NHLPORT_PGO_GEN
+    // Profiling build only: test runs are stopped from outside, so the counters are written
+    // out about once a minute instead of at exit.
+    static u32 pgo_flips = 0;
+    if (++pgo_flips % 3600 == 0) {
+        __llvm_profile_write_file();
+    }
+#endif
+    texture_cache.ProcessDownloadImages();
     texture_cache.RunGarbageCollector();
+    ReportDrawProfile();
+    // Staging buffers age in frames too; they were trimmed only every few seconds.
     runtime.TickFrame();
 }
 
@@ -514,12 +631,21 @@ bool Rasterizer::BindResources(const Pipeline* pipeline) {
         set_writes.resize(set_writes.size() + stage->buffers.size() + stage->images.size() +
                           stage->samplers.size());
         BindBuffers(*stage, binding, push_data);
+        if (current_lap) {
+            current_lap->Mark(PartBuffers);
+        }
         BindTextures(*stage, binding);
+        if (current_lap) {
+            current_lap->Mark(PartTextures);
+        }
         uses_dma |= stage->uses_dma;
     }
 
     if (uses_dma) {
         buffer_cache.SynchronizeDmaBuffers();
+    }
+    if (current_lap) {
+        current_lap->Mark(PartDma);
     }
 
     return true;
@@ -1657,6 +1783,7 @@ void Rasterizer::FillBuffer(VAddr address, u32 num_bytes, u32 value, bool is_gds
                                                  address, num_bytes, value));
         }
         if (!buffer_cache.IsRegionGpuModified(address, num_bytes)) {
+            VideoCore::Perf::gpu_signals.fetch_add(1, std::memory_order_relaxed);
             u32* buffer = std::bit_cast<u32*>(address);
             std::fill(buffer, buffer + (num_bytes / sizeof(u32)), value);
             return;
@@ -1677,6 +1804,7 @@ void Rasterizer::FillBuffer(VAddr address, u32 num_bytes, u32 value, bool is_gds
 }
 
 void Rasterizer::InlineData(VAddr address, const void* data, u32 num_bytes) {
+    VideoCore::Perf::gpu_signals.fetch_add(1, std::memory_order_relaxed);
     // nhlport: WRITE_DATA (fences, counters) used to be a plain store through the protected
     // guest view. NHL 24 keeps those labels in pages that also hold GPU-written buffers, so each
     // store faulted and forced a full GPU drain to read the page back (1.7-3 per frame). Write
@@ -1707,6 +1835,7 @@ void Rasterizer::CopyBuffer(VAddr dst, VAddr src, u32 num_bytes, bool dst_gds, b
         if (!src_gds && !buffer_cache.IsRegionGpuModified(src, num_bytes) &&
             !texture_cache.FindImageFromRange(src, num_bytes)) {
             // Both buffers were not transferred to GPU yet. Can safely copy in host memory.
+            VideoCore::Perf::gpu_signals.fetch_add(1, std::memory_order_relaxed);
             std::memcpy(std::bit_cast<void*>(dst), std::bit_cast<void*>(src), num_bytes);
             return;
         }

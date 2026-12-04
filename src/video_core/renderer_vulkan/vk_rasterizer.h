@@ -84,6 +84,9 @@ public:
     u64 Flush();
     void Finish();
     void OnSubmit();
+
+    /// nhlport: guest frame boundary; runs the texture cache cleanup.
+    void OnFlip();
     void OnFence();
     PipelineCache& GetPipelineCache() {
         return pipeline_cache;

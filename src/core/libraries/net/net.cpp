@@ -29,6 +29,7 @@
 #include "core/libraries/kernel/threads/pthread.h"
 #include "core/libraries/kernel/time.h"
 #include "core/libraries/libs.h"
+#include "core/libraries/net/net_trace.h"
 #include "core/libraries/net/net.h"
 #include "core/libraries/net/net_error.h"
 #include "core/libraries/net/net_log.h"
@@ -614,6 +615,18 @@ s32 PS4_SYSV_ABI sceNetBandwidthControlSetPolicy() {
 
 s32 PS4_SYSV_ABI sceNetBind(OrbisNetId s, const OrbisNetSockaddr* addr, u32 addrlen) {
     LOG_INFO(Lib_Net, "s = {}, addr = {}", s, FormatSockaddr(addr, addrlen));
+    if (Trace::Enabled() && addr != nullptr && addr->sa_family == ORBIS_NET_AF_INET &&
+        addrlen >= sizeof(OrbisNetSockaddrIn)) {
+        // Trace mode: the game pins outgoing sockets to the LAN address, and Windows will not
+        // connect such a socket to this PC's loopback address. A bind to "LAN address, any
+        // port" only picks the source address, so it is skipped.
+        const auto* in = reinterpret_cast<const OrbisNetSockaddrIn*>(addr);
+        if (in->sin_port == 0 && in->sin_addr != 0 && !Trace::IsLoopback(in->sin_addr)) {
+            Trace::NoteOnce(fmt::format("bind     {} skipped (source address only)",
+                                        FormatSockaddr(addr, addrlen)));
+            return ORBIS_OK;
+        }
+    }
     Core::Net::SocketInfo info{};
     if (const auto r = Core::Net::SocketGetInfo(s, &info); r.error != Error::Ok) {
         return Return(r);
@@ -656,6 +669,14 @@ s32 PS4_SYSV_ABI sceNetBind(OrbisNetId s, const OrbisNetSockaddr* addr, u32 addr
     }
     if (port != 0 && IsReservedPort(port)) {
         return SetErrno(ReservedPortErrno);
+    }
+    if (port != 0 && host.ss_family == AF_INET && Trace::Enabled()) {
+        const u16 shifted = Trace::HostPortFor(port);
+        if (shifted != port) {
+            reinterpret_cast<sockaddr_in*>(&host)->sin_port = htons(shifted);
+            Trace::NoteOnce(fmt::format("bind     port {} -> host port {} (player {})", port,
+                                        shifted, Trace::PlayerIndex()));
+        }
     }
     const auto r = Core::Net::SocketBind(s, reinterpret_cast<sockaddr*>(&host), host_len);
     if (r.error == Error::Ok) {
@@ -1006,6 +1027,17 @@ s32 PS4_SYSV_ABI sceNetConfigWlanSetDeviceConfig() {
 
 s32 PS4_SYSV_ABI sceNetConnect(OrbisNetId s, const OrbisNetSockaddr* addr, u32 addrlen) {
     LOG_DEBUG(Lib_Net, "s = {}, addr = {}", s, FormatSockaddr(addr, addrlen));
+    if (Trace::Enabled() && addr != nullptr) {
+        const bool local = addr->sa_family == ORBIS_NET_AF_INET &&
+                           addrlen >= sizeof(OrbisNetSockaddrIn) &&
+                           Trace::IsThisPC(
+                               reinterpret_cast<const OrbisNetSockaddrIn*>(addr)->sin_addr);
+        Trace::NoteOnce(fmt::format("connect  {}{}", FormatSockaddr(addr, addrlen),
+                                    local ? "" : "  -> refused (not this PC)"));
+        if (!local) {
+            return SetErrno(ORBIS_NET_ECONNREFUSED);
+        }
+    }
     Core::Net::SocketInfo info{};
     if (const auto r = Core::Net::SocketGetInfo(s, &info); r.error != Error::Ok) {
         return Return(r);
@@ -1244,7 +1276,14 @@ static s32 sceNetEpollWaitImpl(OrbisNetId eid, OrbisNetEpollEvent* events, s32 m
 
 s32 PS4_SYSV_ABI sceNetEpollWait(OrbisNetId eid, OrbisNetEpollEvent* events, s32 maxevents,
                                  s32 timeout_us) {
+    const auto wait_start = std::chrono::steady_clock::now();
     const s32 r = sceNetEpollWaitImpl(eid, events, maxevents, timeout_us);
+    const auto waited = std::chrono::steady_clock::now() - wait_start;
+    if (waited > std::chrono::seconds(2)) {
+        LOG_WARNING(Lib_Net, "eid = {} waited {} ms (timeout asked {} us) -> {}", eid,
+                    std::chrono::duration_cast<std::chrono::milliseconds>(waited).count(),
+                    timeout_us, r);
+    }
     if (r > 0) {
         LOG_TRACE(Lib_Net, "eid = {}, timeout = {} us -> {} (first: id {} {})", eid, timeout_us, r,
                   events[0].ident, EpollEventsName(events[0].events));
@@ -2009,6 +2048,11 @@ s32 PS4_SYSV_ABI sceNetRecvfrom(OrbisNetId s, void* buf, u64 len, s32 flags, Orb
         CountTraffic(s, false, r);
         if (addr != nullptr && paddrlen != nullptr) {
             NoteP2PPeer(s, false, addr, *paddrlen);
+            if (Trace::Enabled() && addr->sa_family == ORBIS_NET_AF_INET &&
+                *paddrlen >= sizeof(OrbisNetSockaddrIn) &&
+                !Trace::IsLoopback(reinterpret_cast<const OrbisNetSockaddrIn*>(addr)->sin_addr)) {
+                Trace::NoteOnce(fmt::format("received {} ({} bytes)", FormatSockaddr(addr, *paddrlen), r));
+            }
         }
     }
     LOG_TRACE(Lib_Net, "s = {}, len = {}, flags = {:#x} -> {}{}", s, len, flags,
@@ -2302,6 +2346,17 @@ static s32 sceNetSendtoImpl(OrbisNetId s, const void* buf, u64 len, s32 flags,
 
 s32 PS4_SYSV_ABI sceNetSendto(OrbisNetId s, const void* buf, u64 len, s32 flags,
                               const OrbisNetSockaddr* addr, u32 addrlen) {
+    if (Trace::Enabled() && addr != nullptr) {
+        const bool local = addr->sa_family == ORBIS_NET_AF_INET &&
+                           addrlen >= sizeof(OrbisNetSockaddrIn) &&
+                           Trace::IsThisPC(
+                               reinterpret_cast<const OrbisNetSockaddrIn*>(addr)->sin_addr);
+        Trace::NoteOnce(fmt::format("datagram {} ({} bytes){}", FormatSockaddr(addr, addrlen), len,
+                                    local ? "" : "  -> dropped (not this PC)"));
+        if (!local) {
+            return static_cast<s32>(len);
+        }
+    }
     const s32 r = sceNetSendtoImpl(s, buf, len, flags, addr, addrlen);
     if (r > 0) {
         CountTraffic(s, true, r);

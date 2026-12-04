@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include <bit>
 #include <deque>
 #include <boost/container/small_vector.hpp>
 
@@ -106,6 +107,25 @@ public:
     /// Commits pending sparse buffer memory binds. Must be called before every scheduler submit.
     void SubmitPendingArenaBinds(Vulkan::SubmitInfo& info);
 
+    /// nhlport: one call per guest frame; ages the arena allocations.
+    void AdvanceFrame() noexcept {
+        ++frame_tick;
+    }
+
+    /// nhlport: unbinds and frees arena memory that was not requested for min_idle_frames and
+    /// holds nothing the GPU wrote. The ranges go back to the never-resident state, so the next
+    /// request uploads them again. With wait the memory is free on return (stalls for the
+    /// GPU); without, it is freed once the GPU has passed the unbind. Returns the bytes.
+    u64 ReleaseIdleMemory(u64 min_idle_frames, bool wait);
+
+    /// nhlport: arena bytes not requested for min_idle_frames.
+    [[nodiscard]] u64 GetIdleArenaBytes(u64 min_idle_frames) const;
+
+    /// nhlport: device memory allocated for the sparse buffer arenas.
+    [[nodiscard]] u64 GetArenaMemoryBytes() const noexcept {
+        return arena_memory_bytes;
+    }
+
 private:
     struct ArenaBinds {
         const Buffer* arena;
@@ -141,6 +161,23 @@ private:
     std::unique_ptr<MemoryTracker> memory_tracker;
 
     StreamBuffer stream_buffer;
+    /// nhlport: small read-only buffers already copied into the stream buffer, keyed by guest
+    /// range, so repeated binds of the same range reuse the copy (see ObtainBuffer).
+    struct StreamCopy {
+        VAddr addr{};
+        u64 offset{};
+        u64 hash{};
+        u32 size{};
+        u32 wraps{};
+        u32 signals{};
+        u32 tick{};
+    };
+    static constexpr size_t STREAM_COPY_SLOTS = 8192;
+    std::array<StreamCopy, STREAM_COPY_SLOTS> stream_copies{};
+    int stream_reuse_mode{0};
+    struct StreamReuseStats {
+        u64 copies{}, hits{}, stale{};
+    } stream_stats;
     Buffer gds_buffer;
     RangeSet gpu_modified_ranges;
     /// nhlport: scheduler tick of the newest GPU write per 512 KB window (the readback window
@@ -174,6 +211,16 @@ private:
     };
     IntervalList<Backing> resident_ranges;
 
+    u64 arena_memory_bytes{};
+    struct ArenaAllocation {
+        u64 size;
+        u64 last_use;
+    };
+    static u64 AllocationKey(vk::DeviceMemory memory) noexcept {
+        return std::bit_cast<u64>(static_cast<VkDeviceMemory>(memory));
+    }
+    absl::flat_hash_map<u64, ArenaAllocation> arena_allocations;
+    u64 frame_tick{};
     u32 arena_memory_type_index{};
     u32 block_size{};
     u32 block_shift{};

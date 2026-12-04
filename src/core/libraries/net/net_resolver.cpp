@@ -17,6 +17,7 @@
 #include "core/libraries/net/net_error.h"
 #include "core/libraries/net/net_log.h"
 #include "core/libraries/net/net_resolver.h"
+#include "core/libraries/net/net_trace.h"
 #include "core/net/guest_net.h"
 #include "core/net/host_net.h"
 
@@ -78,6 +79,12 @@ s32 Lookup(std::string hostname, bool allow_literal, std::vector<u32>* addrs) {
             addrs->push_back(literal.s_addr);
             return 0;
         }
+    }
+    if (Trace::Enabled()) {
+        // Trace mode: no DNS query is sent; every name resolves to this PC.
+        Trace::NoteOnce(fmt::format("lookup   {}  -> answered 127.0.0.1", hostname));
+        addrs->push_back(htonl(INADDR_LOOPBACK));
+        return 0;
     }
     if (!IsOnline()) {
         return ORBIS_NET_ERROR_RESOLVER_ENODNS;

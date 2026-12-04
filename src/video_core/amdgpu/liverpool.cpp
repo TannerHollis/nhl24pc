@@ -14,6 +14,7 @@
 #include "core/libraries/videoout/driver.h"
 #include "core/memory.h"
 #include "core/platform.h"
+#include "video_core/amdgpu/gpu_sampler.h"
 #include "video_core/amdgpu/liverpool.h"
 #include "video_core/amdgpu/pm4_cmds.h"
 #include "video_core/perf_counters.h"
@@ -167,6 +168,7 @@ void Liverpool::ProcessCommands() {
 
 void Liverpool::Process(std::stop_token stoken) {
     Common::SetCurrentThreadName("shadPS4:GpuCommandProcessor");
+    NhlSampler::StartForCurrentThread();
     gpu_id = std::this_thread::get_id();
 #ifdef __linux__
     gpu_tid = gettid();
@@ -242,7 +244,7 @@ void Liverpool::Process(std::stop_token stoken) {
             submit_done = false;
         }
 
-        Platform::IrqC::Instance()->Signal(Platform::InterruptId::GpuIdle);
+        (VideoCore::Perf::gpu_signals.fetch_add(1, std::memory_order_relaxed), Platform::IrqC::Instance())->Signal(Platform::InterruptId::GpuIdle);
     }
 }
 
@@ -365,7 +367,10 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
                     // special NOP packets. For convenience lets assume that it does.
                     VideoCore::Perf::gpu_frame.fetch_add(1, std::memory_order_relaxed);
                     Diag::OnGpuFrameBoundary();
-                    Platform::IrqC::Instance()->Signal(Platform::InterruptId::GfxFlip);
+                    (VideoCore::Perf::gpu_signals.fetch_add(1, std::memory_order_relaxed), Platform::IrqC::Instance())->Signal(Platform::InterruptId::GfxFlip);
+                    if (rasterizer) {
+                        rasterizer->OnFlip();
+                    }
                     break;
                 }
                 case PM4CmdNop::PayloadType::PatchedFlipEop: {
@@ -377,8 +382,11 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
                     // never arrive and the game eventually deadlocks.
                     VideoCore::Perf::gpu_frame.fetch_add(1, std::memory_order_relaxed);
                     Diag::OnGpuFrameBoundary();
-                    Platform::IrqC::Instance()->Signal(Platform::InterruptId::GfxFlip);
-                    Platform::IrqC::Instance()->Signal(Platform::InterruptId::GfxEop);
+                    (VideoCore::Perf::gpu_signals.fetch_add(1, std::memory_order_relaxed), Platform::IrqC::Instance())->Signal(Platform::InterruptId::GfxFlip);
+                    if (rasterizer) {
+                        rasterizer->OnFlip();
+                    }
+                    (VideoCore::Perf::gpu_signals.fetch_add(1, std::memory_order_relaxed), Platform::IrqC::Instance())->Signal(Platform::InterruptId::GfxEop);
                     break;
                 }
                 case PM4CmdNop::PayloadType::DebugMarkerPush: {
@@ -772,7 +780,7 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
                 }
                 event_eos->SignalFence([](void* address, u64 data, u32 num_bytes) {
                     auto* memory = Core::Memory::Instance();
-                    ASSERT(memory->TryWriteBacking(address, &data, num_bytes));
+                    VideoCore::Perf::gpu_signals.fetch_add(1, std::memory_order_relaxed); ASSERT(memory->TryWriteBacking(address, &data, num_bytes));
                 });
                 if (event_eos->command == PM4CmdEventWriteEos::Command::GdsStore) {
                     ASSERT(event_eos->size == 1);
@@ -792,9 +800,9 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
                 event_eop->SignalFence(
                     [](void* address, u64 data, u32 num_bytes) {
                         auto* memory = Core::Memory::Instance();
-                        ASSERT(memory->TryWriteBacking(address, &data, num_bytes));
+                        VideoCore::Perf::gpu_signals.fetch_add(1, std::memory_order_relaxed); ASSERT(memory->TryWriteBacking(address, &data, num_bytes));
                     },
-                    [] { Platform::IrqC::Instance()->Signal(Platform::InterruptId::GfxEop); });
+                    [] { (VideoCore::Perf::gpu_signals.fetch_add(1, std::memory_order_relaxed), Platform::IrqC::Instance())->Signal(Platform::InterruptId::GfxEop); });
                 break;
             }
             case PM4ItOpcode::DmaData: {
@@ -1276,7 +1284,7 @@ Liverpool::Task Liverpool::ProcessCompute(std::span<const u32> acb, u32 vqid) {
                     }
                 },
                 [pipe_id = queue.pipe_id] {
-                    Platform::IrqC::Instance()->Signal(static_cast<Platform::InterruptId>(pipe_id));
+                    (VideoCore::Perf::gpu_signals.fetch_add(1, std::memory_order_relaxed), Platform::IrqC::Instance())->Signal(static_cast<Platform::InterruptId>(pipe_id));
                 },
                 [this](VAddr dst, u16 gds_index, u16 num_dwords) {
                     rasterizer->CopyBuffer(dst, gds_index, num_dwords * sizeof(u32), false, true);

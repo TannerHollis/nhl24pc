@@ -10,12 +10,14 @@
 
 #include "common/elf_info.h"
 #include "common/logging/log.h"
+#include "core/libraries/net/net_trace.h"
 #include "core/emulator_settings.h"
 #include "core/libraries/error_codes.h"
 #include "core/libraries/kernel/process.h"
 #include "core/libraries/libs.h"
 #include "core/libraries/np/np_error.h"
 #include "core/libraries/np/np_manager.h"
+#include "core/libraries/np/port_account.h"
 #include "core/tls.h"
 #include "core/user_manager.h"
 #include "core/user_settings.h"
@@ -834,7 +836,12 @@ void NotifyNpStateFromUserServiceEvent(Libraries::UserService::OrbisUserServiceE
                                        Libraries::UserService::OrbisUserServiceUserId user_id) {
     switch (event_type) {
     case Libraries::UserService::OrbisUserServiceEventType::Login:
-        if (g_shadnet_enabled) {
+        if (Libraries::Net::Trace::Enabled()) {
+            // While the account page holds the first sign-in, the user is not on PSN yet; the
+            // SignedIn event follows when the hold ends (see RegisterLib).
+            QueueNpStateEvent(user_id, PortAccount::HoldingSignIn() ? OrbisNpState::SignedOut
+                                                                    : OrbisNpState::SignedIn);
+        } else if (g_shadnet_enabled) {
             // Handler connects the user and fires SignedIn via the bridge on success.
             Libraries::Np::NpHandler::GetInstance().OnUserLoggedIn(user_id);
         } else {
@@ -1211,7 +1218,9 @@ void DeregisterNpCallback(std::string key) {
 void RegisterLib(Core::Loader::SymbolsResolver* sym) {
     ASSERT_MSG(Libraries::Kernel::sceKernelGetCompiledSdkVersion(&g_firmware_version) == ORBIS_OK,
                "Failed to get compiled SDK version.");
-    g_shadnet_enabled = EmulatorSettings.IsShadNetEnabled();
+    // nhlport: trace mode pretends a PSN account is signed in (see net_trace.h).
+    g_shadnet_enabled =
+        EmulatorSettings.IsShadNetEnabled() || Libraries::Net::Trace::Enabled();
 
     // Route live NP state changes from NpHandler into the dispatch queue so they are
     // delivered on the game's thread during sceNpCheckCallback (single delivery path).
@@ -1222,6 +1231,13 @@ void RegisterLib(Core::Loader::SymbolsResolver* sym) {
         },
         nullptr);
     Libraries::Np::NpHandler::GetInstance().Initialize();
+    // nhlport: the account page's first-run hold ends -> player 1 signs in to "PSN" the way a
+    // console reports a late sign-in, so the game goes online with the chosen identity.
+    PortAccount::SetSignInReleasedHandler([] {
+        if (const auto* u = UserManagement.GetUserByPlayerIndex(1)) {
+            QueueNpStateEvent(u->user_id, OrbisNpState::SignedIn);
+        }
+    });
 
     LIB_FUNCTION("GpLQDNKICac", "libSceNpManager", 1, "libSceNpManager", sceNpCreateRequest);
     LIB_FUNCTION("eiqMCt9UshI", "libSceNpManager", 1, "libSceNpManager", sceNpCreateAsyncRequest);

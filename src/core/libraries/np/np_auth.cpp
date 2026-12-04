@@ -3,11 +3,13 @@
 
 #include <mutex>
 #include "common/logging/log.h"
+#include "core/libraries/net/net_trace.h"
 #include "core/emulator_settings.h"
 #include "core/libraries/error_codes.h"
 #include "core/libraries/libs.h"
 #include "core/libraries/np/np_auth.h"
 #include "core/libraries/np/np_error.h"
+#include "core/libraries/np/port_account.h"
 #include "core/libraries/system/userservice.h"
 
 namespace Libraries::Np::NpAuth {
@@ -121,8 +123,18 @@ s32 GetAuthorizationCode(s32 req_id, const OrbisNpAuthGetAuthorizationCodeParame
 
     LOG_ERROR(Lib_NpAuth, "(STUBBED) called, req_id = {:#x}, async = {}", req_id, request.async);
 
+    Libraries::Net::Trace::Note(std::string{"psn-auth login code asked: client_id='"} +
+                                (param->client_id ? param->client_id->id : "(null)") +
+                                "' scope='" + (param->scope ? param->scope : "(null)") +
+                                "' -> placeholder code given");
     std::memset(auth_code, 0, sizeof(OrbisNpAuthorizationCode));
-    std::strncpy(auth_code->code, "AUTHEN", 7);
+    // Player N (NHLPORT_TRACE_PLAYER) signs in with "AUTHEN<N>" so the stand-in can tell copies
+    // apart; player 1 keeps the original code.
+    // Signed in to an online account (port_account.h): "AUTHEN:" + its session token instead.
+    const int player = Libraries::Net::Trace::PlayerIndex();
+    const std::string code = PortAccount::AuthCodeForGame().value_or(
+        player == 1 ? std::string{"AUTHEN"} : "AUTHEN" + std::to_string(player));
+    std::strncpy(auth_code->code, code.c_str(), sizeof(auth_code->code) - 1);
     if (issuer_id != nullptr) {
         *issuer_id = ORBIS_NP_AUTH_ISSUER_ID;
     }
@@ -368,7 +380,8 @@ s32 PS4_SYSV_ABI sceNpAuthDeleteRequest(s32 req_id) {
 }
 
 void RegisterLib(Core::Loader::SymbolsResolver* sym) {
-    g_shadnet_enabled = EmulatorSettings.IsShadNetEnabled();
+    g_shadnet_enabled =
+        EmulatorSettings.IsShadNetEnabled() || Libraries::Net::Trace::Enabled();
 
     LIB_FUNCTION("6bwFkosYRQg", "libSceNpAuth", 1, "libSceNpAuth", sceNpAuthCreateRequest);
     LIB_FUNCTION("N+mr7GjTvr8", "libSceNpAuth", 1, "libSceNpAuth", sceNpAuthCreateAsyncRequest);

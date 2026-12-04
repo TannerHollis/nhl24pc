@@ -66,4 +66,6 @@ private:
 
 using Signals = Common::Singleton<SignalDispatch>;
 
+void ArmGuestBreakpoints(u64 eboot_base);
+
 } // namespace Core

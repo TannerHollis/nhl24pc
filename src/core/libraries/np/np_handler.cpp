@@ -10,6 +10,7 @@
 #include "common/elf_info.h"
 #include "common/logging/log.h"
 #include "common/string_util.h"
+#include "core/libraries/net/net_trace.h"
 #include "core/emulator_settings.h"
 #include "core/libraries/invitation_dialog/invitation_dialog.h"
 #include "core/libraries/net/net.h"
@@ -17,6 +18,7 @@
 #include "core/libraries/net/net_upnp.h"
 #include "core/libraries/np/np_error.h"
 #include "core/libraries/np/np_manager.h"
+#include "core/libraries/np/port_account.h"
 #include "core/libraries/np/np_matching2/np_matching2_internal.h"
 #include "core/libraries/np/np_matching2/np_matching2_mm.h"
 #include "core/libraries/np/np_score/np_score.h"
@@ -514,6 +516,11 @@ void NpHandler::TryReconnect() {
 }
 
 bool NpHandler::IsPsnSignedIn(s32 user_id) const {
+    if (Libraries::Net::Trace::Enabled()) {
+        // Trace mode: every local user counts as signed in, except while the account page holds
+        // the first sign-in (port_account.h).
+        return user_id != -1 && !PortAccount::HoldingSignIn();
+    }
     std::lock_guard lock(m_mutex_clients);
     auto it = m_clients.find(user_id);
     return it != m_clients.end() && it->second->IsAuthenticated();
@@ -530,6 +537,20 @@ bool NpHandler::IsAnySignedIn() const {
 OrbisNpId NpHandler::GetNpId(s32 user_id) const {
     std::lock_guard lock(m_mutex_clients);
     auto it = m_np_ids.find(user_id);
+    if (it == m_np_ids.end() && Libraries::Net::Trace::Enabled()) {
+        OrbisNpId fake{};
+        // Signed in to an online account: its username (up to 16 characters, the full field).
+        if (const auto name = PortAccount::OnlineIdFor(user_id)) {
+            std::memcpy(fake.handle.data, name->data(),
+                        std::min(name->size(), sizeof(fake.handle.data)));
+            return fake;
+        }
+        const int player = Libraries::Net::Trace::PlayerIndex();
+        const std::string name =
+            player == 1 ? std::string{"TracePlayer"} : "TracePlayer" + std::to_string(player);
+        std::strncpy(fake.handle.data, name.c_str(), sizeof(fake.handle.data) - 1);
+        return fake;
+    }
     return it != m_np_ids.end() ? it->second : OrbisNpId{};
 }
 
@@ -546,6 +567,14 @@ std::string NpHandler::GetAvatarUrl(s32 user_id) const {
 OrbisNpAccountId NpHandler::GetAccountId(s32 user_id) const {
     std::lock_guard lock(m_mutex_clients);
     auto it = m_clients.find(user_id);
+    if (it == m_clients.end() && Libraries::Net::Trace::Enabled()) {
+        // The account's id must equal what the server puts in game setup (POID), or the game's
+        // StripNonLocalUsers drops local control.
+        if (const auto id = PortAccount::AccountIdFor(user_id)) {
+            return *id;
+        }
+        return Libraries::Net::Trace::PlaceholderAccountId(user_id);
+    }
     return it != m_clients.end() ? static_cast<OrbisNpAccountId>(it->second->GetUserId()) : 0;
 }
 
@@ -769,6 +798,17 @@ s32 NpHandler::GetUserIdByAccountId(u64 account_id) const {
     for (auto& [uid, client] : m_clients) {
         if (static_cast<u64>(client->GetUserId()) == account_id)
             return uid;
+    }
+    // Inverse of the trace-mode placeholder handed out by GetAccountId (callers check that the
+    // user is a logged-in local user).
+    if (Libraries::Net::Trace::Enabled()) {
+        if (const auto account_uid = PortAccount::UserIdFor(account_id)) {
+            return *account_uid;
+        }
+        const s32 uid = Libraries::Net::Trace::PlaceholderUserId(account_id);
+        if (uid > 0) {
+            return uid;
+        }
     }
     return -1;
 }

@@ -153,7 +153,14 @@ void Setup(std::string_view shadps4_filename) {
 
 void Switch(std::string_view game_filename, bool append_log) {
     UpdateSinks();
-    UpdateLogLevels(EmulatorSettings.GetLogFilter());
+    {
+        // nhlport: NHLPORT_NET_TRACE=1 also turns the network libraries' own logging up.
+        std::string filter = EmulatorSettings.GetLogFilter();
+        if (const char* trace = std::getenv("NHLPORT_NET_TRACE"); trace && trace[0] == '1') {
+            filter += " Lib.Net:debug Lib.NetCtl:debug Lib.Http:debug Lib.Ssl:info Lib.Ssl2:info Lib.NpManager:debug Lib.NpAuth:debug Lib.NpWebApi:info Lib.NpMatching2:debug Lib.NpSignaling:debug Lib.Rudp:debug";
+        }
+        UpdateLogLevels(filter);
+    }
     UpdateLogFlushLevel(EmulatorSettings.GetLogFlushLevel());
 
     g_shad_file_sink->_size_limit = EmulatorSettings.GetLogSizeLimit();

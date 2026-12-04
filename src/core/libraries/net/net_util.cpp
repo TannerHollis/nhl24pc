@@ -36,6 +36,7 @@ typedef int net_socket;
 #include <mutex>
 #include <vector>
 #include <string.h>
+#include "core/libraries/net/net_trace.h"
 #include "common/assert.h"
 #include "common/logging/log.h"
 #include "core/libraries/error_codes.h"
@@ -388,6 +389,12 @@ bool NetUtilInternal::RetrieveIp() {
 }
 
 int NetUtilInternal::ResolveHostname(const char* hostname, Libraries::Net::OrbisNetInAddr* addr) {
+    if (Libraries::Net::Trace::Enabled() && hostname != nullptr && addr != nullptr) {
+        Libraries::Net::Trace::NoteOnce(
+            std::string{"lookup   "} + hostname + "  -> answered 127.0.0.1 (util)");
+        addr->inaddr_addr = htonl(INADDR_LOOPBACK);
+        return ORBIS_OK;
+    }
     const addrinfo hints = {
         .ai_flags = AI_V4MAPPED | AI_ADDRCONFIG,
         .ai_family = AF_INET,

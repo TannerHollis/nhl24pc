@@ -125,6 +125,7 @@ int PS4_SYSV_ABI sceAudioInOpen(Libraries::UserService::OrbisUserServiceUserId u
         if (!port->impl) {
             throw std::runtime_error("Failed to create audio backend");
         }
+        port->device_available.store(port->impl->IsAvailable(), std::memory_order_release);
 
     } catch (const std::bad_alloc&) {
         LOG_ERROR(Lib_AudioIn, "Failed to allocate memory for audio port");
@@ -247,9 +248,11 @@ int PS4_SYSV_ABI sceAudioInGetSilentState(s32 handle) {
         return ORBIS_AUDIO_IN_ERROR_NOT_OPENED;
     }
 
+    // No port mutex here: a thread in sceAudioInInput holds it while it waits for samples, back
+    // to back, and a caller of this (a voice chat thread holding its own lock) starved behind it
+    // for minutes.
     u32 silent_state = 0;
-    std::scoped_lock lock{port->mutex};
-    if (!port->impl->IsAvailable()) { // if no mic exist or is not available
+    if (!port->device_available.load(std::memory_order_acquire)) { // no mic, or not available
         silent_state |= ORBIS_AUDIO_IN_SILENT_STATE_DEVICE_NONE;
     }
     return silent_state;

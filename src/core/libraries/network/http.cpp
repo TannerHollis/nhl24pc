@@ -24,6 +24,7 @@
 #include "common/elf_info.h"
 #include "common/logging/log.h"
 #include "common/path_util.h"
+#include "core/libraries/net/net_trace.h"
 #include "core/emulator_settings.h"
 #include "core/libraries/error_codes.h"
 #include "core/libraries/kernel/kernel.h"
@@ -1746,16 +1747,63 @@ int PS4_SYSV_ABI sceHttpSendRequest(int reqId, const void* postData, u64 size) {
     }
 
     const bool online = EmulatorSettings.IsConnectedToNetwork();
+    // Trace mode records the request; it is still only sent when the real setting says online.
+    Libraries::Net::Trace::NoteOnce(
+        fmt::format("web      {} {}://{}:{}{}{}", HttpMethodName(plan.method), plan.scheme,
+                    plan.host, plan.port, plan.path,
+                    online ? "" : "  -> sent to the stand-in's web port instead"));
+    if (Libraries::Net::Trace::Enabled() && !plan.body.empty()) {
+        // Request bodies are small text (XML/JSON) or binary; keep the printable part.
+        std::string text;
+        for (size_t i = 0; i < plan.body.size() && i < 1500; ++i) {
+            const u8 c = plan.body[i];
+            text += (c >= 0x20 && c < 0x7f) ? static_cast<char>(c) : (c == 0x0a ? ' ' : '.');
+        }
+        Libraries::Net::Trace::NoteOnce(
+            fmt::format("web-body {} bytes to {}{}: {}", plan.body.size(), plan.host, plan.path, text));
+    }
     LOG_INFO(Lib_Http, "reqId={} dispatched to async worker [{} {} {}://{}:{}{}]", reqId,
              online ? "ONLINE" : "OFFLINE", HttpMethodName(plan.method), plan.scheme, plan.host,
              plan.port, plan.path);
 
-    std::thread([req_ptr, reqId, plan = std::move(plan), online]() {
+    // nhlport trace mode: every request goes to a stand-in on this PC, which answers at once, so
+    // the worker runs inline. DirtySDK polls for the result in the same tick it sends the request
+    // (sceHttpWaitRequest timeout=0, then GetStatusCode); with a background thread it reads EAGAIN
+    // and tears the request down before the answer arrives.
+    const bool answer_inline = Libraries::Net::Trace::Enabled();
+    auto worker = [req_ptr, reqId, plan = std::move(plan), online]() {
         HttpResponse local_res;
         s32 worker_errno = 0;
         u32 success_event_bits = 0; // 0 = no event (offline path uses failure bits)
 
-        if (!online) {
+        if (Libraries::Net::Trace::Enabled() &&
+            plan.host.find("gosredirector") != std::string::npos &&
+            plan.path.find("getServerInstance") != std::string::npos) {
+            // nhlport trace mode: answer EA's server directory ourselves, pointing at this PC.
+            const std::string xml = Libraries::Net::Trace::RedirectorReply();
+            local_res.status_code = 200;
+            local_res.content_length_result = 0;
+            local_res.body.assign(xml.begin(), xml.end());
+            local_res.content_length = local_res.body.size();
+            local_res.all_headers_blob = "HTTP/1.1 200 OK\r\nContent-Type: application/xml\r\n"
+                                         "Content-Length: " +
+                                         std::to_string(xml.size()) + "\r\n\r\n";
+            success_event_bits =
+                ORBIS_HTTP_NB_EVENT_IN | ORBIS_HTTP_NB_EVENT_OUT | ORBIS_HTTP_NB_EVENT_RESOLVED;
+            Libraries::Net::Trace::Note("redirector answered locally: use 127.0.0.1:" +
+                                        std::to_string(Libraries::Net::Trace::BlazeSinkPort) +
+                                        ", not encrypted");
+        } else if (Libraries::Net::Trace::Enabled()) {
+            // nhlport trace mode: every web request goes to the stand-in on this PC, plain HTTP.
+            SendRequestPlan routed = plan;
+            routed.headers.emplace_back("X-Standin-Host", plan.host);
+            routed.headers.emplace_back("X-Standin-Scheme", plan.scheme);
+            routed.scheme = "http";
+            routed.host = "127.0.0.1";
+            routed.port = Libraries::Net::Trace::WebSinkPort;
+            routed.ctx_has_loaded_certs = false;
+            worker_errno = RunRealHttpRequest(routed, local_res, success_event_bits);
+        } else if (!online) {
             SynthesizeTransportFailureResponse(local_res);
             worker_errno = ORBIS_HTTP_ERROR_RESOLVER_ENODNS;
         } else {
@@ -1809,7 +1857,12 @@ int PS4_SYSV_ABI sceHttpSendRequest(int reqId, const void* postData, u64 size) {
                           req_ptr->epoll_id, event_bits);
             }
         }
-    }).detach();
+    };
+    if (answer_inline) {
+        worker();
+    } else {
+        std::thread(std::move(worker)).detach();
+    }
 
     return ORBIS_OK;
 }

@@ -13,7 +13,10 @@
 #include "pad.h"
 
 #include <algorithm>
+#include <chrono>
+#include <cstdlib>
 #include <array>
+#include <atomic>
 #include <optional>
 
 namespace Libraries::Pad {
@@ -365,6 +368,163 @@ int PS4_SYSV_ABI scePadOutputReport() {
     return ORBIS_OK;
 }
 
+// nhlport: NHLPORT_AUTOPILOT=<period ms> (1 = 1500) taps Cross for 120 ms once per period,
+// starting NHLPORT_AUTOPILOT_DELAY seconds (default 45) after the first pad read, for unattended
+// test runs. Real input still works alongside it.
+// Every 8th tap is Circle, which backs out of a pause sub-menu that Cross cannot leave.
+// The Performance panel (Home) turns it on/off and picks where it acts: menus only, matches
+// only, or both. Context = the flip rate the game asks for: 30 Hz in its front end (menus,
+// lobby, matchmaking), 60 Hz in a match (and during the boot screens before the front end,
+// which count as menus). Short 30 Hz stretches inside a match (replays) count as menus.
+static const s64 autopilot_env_period_ms = [] {
+    const char* v = std::getenv("NHLPORT_AUTOPILOT");
+    const s64 n = v ? std::atoll(v) : 0;
+    return n <= 0 ? s64{0} : n < 300 ? s64{1500} : n;
+}();
+static std::atomic<bool> autopilot_enabled{autopilot_env_period_ms != 0};
+static std::atomic<int> autopilot_mode{static_cast<int>(AutopilotMode::Both)};
+static std::atomic<s32> autopilot_flip_rate{0};
+static std::atomic<bool> autopilot_seen_front_end{false};
+static std::atomic<s64> front_end_shown_at_ms{0};
+
+bool AutopilotEnabled() {
+    return autopilot_enabled.load(std::memory_order_relaxed);
+}
+void SetAutopilotEnabled(bool enabled) {
+    autopilot_enabled.store(enabled, std::memory_order_relaxed);
+}
+AutopilotMode GetAutopilotMode() {
+    return static_cast<AutopilotMode>(autopilot_mode.load(std::memory_order_relaxed));
+}
+void SetAutopilotMode(AutopilotMode mode) {
+    autopilot_mode.store(static_cast<int>(mode), std::memory_order_relaxed);
+}
+s64 GameFrontEndShownAtMs() {
+    return front_end_shown_at_ms.load(std::memory_order_relaxed);
+}
+
+bool AutopilotInMatch() {
+    return autopilot_seen_front_end.load(std::memory_order_relaxed) &&
+           autopilot_flip_rate.load(std::memory_order_relaxed) == 0;
+}
+void AutopilotNoteFlipRate(s32 rate) {
+    if (rate != 0) {
+        autopilot_seen_front_end.store(true, std::memory_order_relaxed);
+        s64 expected = 0;
+        front_end_shown_at_ms.compare_exchange_strong(
+            expected,
+            std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now().time_since_epoch())
+                .count(),
+            std::memory_order_relaxed);
+    }
+    autopilot_flip_rate.store(rate, std::memory_order_relaxed);
+}
+
+// Real controller input pauses the autopilot for this long (steady_clock ms of the last input).
+static constexpr s64 autopilot_yield_ms = 30'000;
+static std::atomic<s64> autopilot_last_real_input_ms{-autopilot_yield_ms};
+
+static s64 AutopilotNowMs() {
+    return std::chrono::duration_cast<std::chrono::milliseconds>(
+               std::chrono::steady_clock::now().time_since_epoch())
+        .count();
+}
+
+int AutopilotYieldSecondsLeft() {
+    const s64 left = autopilot_last_real_input_ms.load(std::memory_order_relaxed) +
+                     autopilot_yield_ms - AutopilotNowMs();
+    return left > 0 ? static_cast<int>((left + 999) / 1000) : 0;
+}
+
+// Buttons, a stick pushed well off centre, or a trigger pulled: the player is using the pad.
+static void AutopilotNoteRealInput(const Input::State& s) {
+    const auto off_centre = [&](Input::Axis a) {
+        const int v = s.axes[static_cast<int>(a)];
+        return v < 128 - 48 || v > 128 + 48;
+    };
+    const bool used = s.buttonsState != OrbisPadButtonDataOffset::None ||
+                      off_centre(Input::Axis::LeftX) || off_centre(Input::Axis::LeftY) ||
+                      off_centre(Input::Axis::RightX) || off_centre(Input::Axis::RightY) ||
+                      s.axes[static_cast<int>(Input::Axis::TriggerLeft)] > 48 ||
+                      s.axes[static_cast<int>(Input::Axis::TriggerRight)] > 48;
+    if (used) {
+        autopilot_last_real_input_ms.store(AutopilotNowMs(), std::memory_order_relaxed);
+    }
+}
+
+// What the autopilot adds to the pad this read. Sticks are only set in a match.
+struct AutopilotOutput {
+    OrbisPadButtonDataOffset buttons = OrbisPadButtonDataOffset::None;
+    bool sticks = false;
+    u8 lx = 128, ly = 128, rx = 128, ry = 128;
+};
+
+// In a match (60 Hz) it plays a simple 6 s cycle instead of tapping on the period:
+//   0.0-4.6 s  skate: left stick forward (up the screen, 3 cycles in 4; down in the 4th) with a
+//              little sideways sway, so the carrier drives toward a net;
+//   2.0 s      Cross tap on every other cycle (skips stoppage scenes, passes/switches player);
+//   4.6-4.8 s  right stick down, 4.8-5.0 s right stick up = slap shot in NHL 24's default
+//              "Total Control" scheme (RS down then up; RS up alone = snap shot) and also a shot
+//              with Skill Stick, so a shootout attempt is skate forward, then shoot;
+//   3.0 s      Circle on every 8th cycle, which backs out of a pause sub-menu.
+// Menus (30 Hz) keep the plain Cross tap every period; Circle is never pressed there (it opens
+// the global EXIT GAME prompt).
+static AutopilotOutput AutopilotProduce() {
+    // The delay counts from the first pad read, also when the panel switches it on later.
+    static const auto start = std::chrono::steady_clock::now();
+    AutopilotOutput out;
+    if (!AutopilotEnabled() || AutopilotYieldSecondsLeft() > 0) {
+        return out;
+    }
+    const AutopilotMode mode = GetAutopilotMode();
+    const bool in_match = AutopilotInMatch();
+    if ((mode == AutopilotMode::MenusOnly && in_match) ||
+        (mode == AutopilotMode::InGameOnly && !in_match)) {
+        return out;
+    }
+    const s64 period_ms = autopilot_env_period_ms ? autopilot_env_period_ms : s64{1500};
+    static const s64 delay_ms = [] {
+        const char* v = std::getenv("NHLPORT_AUTOPILOT_DELAY");
+        return (v && *v ? std::atoll(v) : 45) * 1000;
+    }();
+    const s64 ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                       std::chrono::steady_clock::now() - start)
+                       .count() -
+                   delay_ms;
+    if (ms < 0) {
+        return out;
+    }
+    if (!in_match) {
+        if (ms % period_ms < 120) {
+            out.buttons = OrbisPadButtonDataOffset::Cross;
+        }
+        return out;
+    }
+    constexpr s64 cycle_ms = 6000;
+    const s64 t = ms % cycle_ms;
+    const s64 k = ms / cycle_ms;
+    out.sticks = true;
+    if (t < 4600) {
+        const bool forward_up = k % 4 != 3;
+        out.ly = forward_up ? 0 : 255;
+        static constexpr u8 sway[3] = {88, 168, 128};
+        out.lx = sway[k % 3];
+    } else if (t < 4800) {
+        out.ly = k % 4 != 3 ? 0 : 255;
+        out.ry = 255;
+    } else if (t < 5000) {
+        out.ly = k % 4 != 3 ? 0 : 255;
+        out.ry = 0;
+    }
+    if (k % 2 == 0 && t >= 2000 && t < 2120) {
+        out.buttons = OrbisPadButtonDataOffset::Cross;
+    } else if (k % 8 == 7 && t >= 3000 && t < 3120) {
+        out.buttons = OrbisPadButtonDataOffset::Circle;
+    }
+    return out;
+}
+
 int ProcessStates(OrbisPadData* pData, const Input::State* states, s32 num) {
     if (num > 0 && !states[0].connected) {
         pData[0] = {};
@@ -389,10 +549,18 @@ int ProcessStates(OrbisPadData* pData, const Input::State* states, s32 num) {
         }
 
         pData[i].buttons = states[i].buttonsState;
+        AutopilotNoteRealInput(states[i]);
+        const AutopilotOutput autopilot = AutopilotProduce();
+        pData[i].buttons |= autopilot.buttons;
         pData[i].leftStick.x = states[i].axes[static_cast<int>(Input::Axis::LeftX)];
         pData[i].leftStick.y = states[i].axes[static_cast<int>(Input::Axis::LeftY)];
         pData[i].rightStick.x = states[i].axes[static_cast<int>(Input::Axis::RightX)];
         pData[i].rightStick.y = states[i].axes[static_cast<int>(Input::Axis::RightY)];
+        if (autopilot.sticks) {
+            // Only reached while the real pad is idle (auto-yield).
+            pData[i].leftStick = {autopilot.lx, autopilot.ly};
+            pData[i].rightStick = {autopilot.rx, autopilot.ry};
+        }
         pData[i].analogButtons.l2 = states[i].axes[static_cast<int>(Input::Axis::TriggerLeft)];
         pData[i].analogButtons.r2 = states[i].axes[static_cast<int>(Input::Axis::TriggerRight)];
         pData[i].acceleration.x = states[i].acceleration.x * 0.098;
