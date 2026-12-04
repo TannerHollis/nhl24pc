@@ -384,6 +384,8 @@ struct AudioSettings {
     Setting<std::string> openal_padSpk_output_device{"Default Device"};
     Setting<u32> openal_hrtf{OpenALHrtfMode::HrtfAuto};
     Setting<u32> openal_output_mode{OpenALOutputMode::OutputAuto};
+    // nhlport: overlay Audio tab. Muted = every output plays at volume 0 (applies at once).
+    Setting<bool> audio_muted{false};
 
     std::vector<OverrideItem> GetOverrideableFields() const {
         return std::vector<OverrideItem>{
@@ -406,7 +408,8 @@ struct AudioSettings {
 NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE(AudioSettings, audio_backend, sdl_mic_device,
                                    sdl_main_output_device, sdl_padSpk_output_device,
                                    openal_mic_device, openal_main_output_device,
-                                   openal_padSpk_output_device, openal_hrtf, openal_output_mode)
+                                   openal_padSpk_output_device, openal_hrtf, openal_output_mode,
+                                   audio_muted)
 
 // -------------------------------
 // GPU settings
@@ -427,6 +430,9 @@ struct GPUSettings {
     Setting<bool> ignore_flip_rate{true};
     Setting<bool> full_screen{false};
     Setting<std::string> full_screen_mode{"Windowed"};
+    // nhlport: monitor used for fullscreen, by name (Frontend::ListDisplays); empty = the one
+    // the window is on.
+    Setting<std::string> full_screen_display{""};
     Setting<std::string> present_mode{"Mailbox"};
     Setting<bool> hdr_allowed{false};
     Setting<bool> fsr_enabled{false};
@@ -468,7 +474,8 @@ NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE(GPUSettings, window_width, window_height, int
                                    direct_memory_access_enabled, dump_shaders, patch_shaders,
                                    vblank_frequency, full_screen, full_screen_mode, present_mode,
                                    hdr_allowed, fsr_enabled, rcas_enabled, rcas_attenuation,
-                                   userfaultfd, inline_fetch_shader, ignore_flip_rate)
+                                   userfaultfd, inline_fetch_shader, ignore_flip_rate,
+                                   full_screen_display)
 
 // -------------------------------
 // Vulkan settings
@@ -658,6 +665,11 @@ public:
 
     // General settings
     SETTING_FORWARD(m_general, VolumeSlider, volume_slider)
+    SETTING_FORWARD_BOOL(m_audio, AudioMuted, audio_muted)
+    /// Volume the audio outputs use: the slider, or 0 while muted.
+    int GetOutputVolume() const {
+        return IsAudioMuted() ? 0 : GetVolumeSlider();
+    }
     SETTING_FORWARD_BOOL(m_general, Neo, neo_mode)
     SETTING_FORWARD_BOOL(m_general, DevKit, dev_kit_mode)
     SETTING_FORWARD(m_general, ExtraDmemInMBytes, extra_dmem_in_mbytes)
@@ -734,6 +746,7 @@ public:
     SETTING_FORWARD_BOOL(m_gpu, CopyGpuBuffers, copy_gpu_buffers)
     SETTING_FORWARD_BOOL(m_gpu, FullScreen, full_screen)
     SETTING_FORWARD(m_gpu, FullScreenMode, full_screen_mode)
+    SETTING_FORWARD(m_gpu, FullScreenDisplay, full_screen_display)
     SETTING_FORWARD(m_gpu, PresentMode, present_mode)
     SETTING_FORWARD(m_gpu, WindowHeight, window_height)
     SETTING_FORWARD(m_gpu, WindowWidth, window_width)

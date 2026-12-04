@@ -334,7 +334,7 @@ void TrophyUI::PlayMp3(std::vector<unsigned char> mp3Data) {
 
     // make this louder than game stream
     SDL_SetAudioStreamGain(stream,
-                           static_cast<float>(EmulatorSettings.GetVolumeSlider() * 0.01f * 1.2f));
+                           static_cast<float>(EmulatorSettings.GetOutputVolume() * 0.01f * 1.2f));
     unsigned char* buffer_ptr = mp3Data.data();
     size_t remaining_size = mp3Data.size();
 
@@ -372,7 +372,7 @@ void TrophyUI::PlayWav(std::vector<unsigned char> wavData) {
 
     // make this louder than game stream
     SDL_SetAudioStreamGain(stream,
-                           static_cast<float>(EmulatorSettings.GetVolumeSlider() * 0.01f * 1.2f));
+                           static_cast<float>(EmulatorSettings.GetOutputVolume() * 0.01f * 1.2f));
     SDL_PutAudioStreamData(stream, audioBuf, audioLen);
     SDL_free(audioBuf);
 }

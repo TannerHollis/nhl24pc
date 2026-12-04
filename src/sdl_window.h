@@ -5,6 +5,7 @@
 
 #include <span>
 #include <string>
+#include <vector>
 
 #include "common/types.h"
 #include "core/libraries/pad/pad.h"
@@ -94,6 +95,19 @@ private:
     bool is_shown{};
     bool is_open{true};
 };
+
+/// nhlport: a monitor for the overlay's fullscreen choice. `name` is unique (" #2" is added to
+/// repeated monitor names) and is what the full_screen_display setting stores.
+struct DisplayChoice {
+    u32 id = 0; // SDL_DisplayID, valid while the monitor stays connected
+    std::string name;
+    int width = 0;
+    int height = 0;
+    bool primary = false;
+};
+std::vector<DisplayChoice> ListDisplays();
+/// SDL_DisplayID of the monitor named by the full_screen_display setting, 0 = not set / gone.
+u32 FindFullscreenDisplay();
 
 void SetWindowIcon(SDL_Window* window, const std::vector<u8>& png);
 void SetDefaultWindowIcon(SDL_Window* window);

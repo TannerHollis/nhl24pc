@@ -3,6 +3,7 @@
 
 #include "layer.h"
 
+#include <SDL3/SDL_audio.h>
 #include <SDL3/SDL_events.h>
 #include <imgui.h>
 
@@ -12,11 +13,13 @@
 #include "core/debug_state.h"
 #include "core/emulator_settings.h"
 #include "core/emulator_state.h"
+#include "core/libraries/audio/audioout_backend.h"
 #include "core/libraries/np/port_account.h"
 #include "core/libraries/pad/pad.h"
 #include "imgui/imgui_std.h"
 #include "imgui_internal.h"
 #include "options.h"
+#include "sdl_window.h"
 #include "video_core/renderer_vulkan/vk_presenter.h"
 #include "widget/frame_dump.h"
 #include "widget/frame_graph.h"
@@ -478,18 +481,16 @@ constexpr std::array<const char*, 3> present_modes = {"Mailbox", "Fifo", "Immedi
 constexpr std::array<const char*, 3> present_mode_labels = {
     "Mailbox (no tearing, lowest latency)", "Fifo (classic v-sync)", "Immediate (may tear)"};
 
-void DrawPerformancePanel() {
-    auto& r = perf_readout;
-    r.Update();
+// ---- Tabs of the Performance / settings panel (Home) ----
 
-    SetNextWindowPos(ImVec2(20.0f, 20.0f), ImGuiCond_FirstUseEver);
-    SetNextWindowSize(ImVec2(470.0f, 0.0f), ImGuiCond_FirstUseEver);
-    if (!Begin("Performance  (Home to close)", &show_perf_panel,
-               ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_NoDocking |
-                   ImGuiWindowFlags_NoNav)) {
-        End();
-        return;
+void DrawRestartNote(bool changed) {
+    if (changed) {
+        TextColored(ImVec4(1.0f, 0.8f, 0.2f, 1.0f), "Save, then restart the game to use it.");
     }
+}
+
+void DrawGraphicsTab() {
+    auto& r = perf_readout;
 
     // ---- Readout ----
     float worst = 0.0f;
@@ -518,8 +519,8 @@ void DrawPerformancePanel() {
     PlotLines("##frametimes", ordered.data(), r.filled, 0, "frame time, 0-50 ms", 0.0f, 50.0f,
               ImVec2(-1.0f, 60.0f));
 
-    // ---- Applies immediately ----
-    SeparatorText("Applies immediately");
+    // ---- Picture (applies immediately) ----
+    SeparatorText("Picture (applies immediately)");
     bool follow_rate = !EmulatorSettings.IsFlipRateIgnored();
     if (Checkbox("Let the game choose 30 fps for replays and cutscenes", &follow_rate)) {
         EmulatorSettings.SetFlipRateIgnored(!follow_rate);
@@ -551,43 +552,44 @@ void DrawPerformancePanel() {
         presenter->RequestPresentModeReload();
     }
 
-    SeparatorText("Online account");
-    TextUnformatted(PortAccount::StatusLine().c_str());
-    SameLine();
-    if (Button("Open account page")) {
-        show_account_window = true;
-    }
-
-    // Test autopilot (NHLPORT_AUTOPILOT sets the start values): taps Cross on a timer.
-    SeparatorText("Test autopilot");
-    bool autopilot = Libraries::Pad::AutopilotEnabled();
-    if (Checkbox("Autopilot (taps Cross)", &autopilot)) {
-        Libraries::Pad::SetAutopilotEnabled(autopilot);
-    }
-    BeginDisabled(!autopilot);
-    static constexpr std::array<const char*, 3> autopilot_modes = {"Menus only", "In-game only",
-                                                                   "Menus and in-game"};
-    int autopilot_mode = static_cast<int>(Libraries::Pad::GetAutopilotMode());
-    if (Combo("Autopilot acts in", &autopilot_mode, autopilot_modes.data(),
-              int(autopilot_modes.size()))) {
-        Libraries::Pad::SetAutopilotMode(static_cast<Libraries::Pad::AutopilotMode>(autopilot_mode));
-    }
-    EndDisabled();
-    TextDisabled("The game is now %s.",
-                 Libraries::Pad::AutopilotInMatch() ? "in a match" : "in menus");
-    if (const int left = Libraries::Pad::AutopilotYieldSecondsLeft(); autopilot && left > 0) {
-        TextColored(ImVec4(1.0f, 0.8f, 0.2f, 1.0f),
-                    "Paused: your controller is in use (resumes %d s after you stop).", left);
-    } else {
-        TextDisabled("Using your controller pauses it for 30 s.");
-    }
-
+    // ---- Display ----
+    SeparatorText("Display");
     if (Button("Toggle fullscreen (F11)")) {
         SDL_Event event;
         SDL_memset(&event, 0, sizeof(event));
         event.type = SDL_EVENT_TOGGLE_FULLSCREEN;
         SDL_PushEvent(&event);
     }
+    static std::vector<Frontend::DisplayChoice> displays;
+    static bool displays_stale = true;
+    const std::string chosen_display = EmulatorSettings.GetFullScreenDisplay();
+    const std::string display_preview =
+        chosen_display.empty() ? std::string("Automatic (the monitor the window is on)")
+                               : chosen_display;
+    if (BeginCombo("Fullscreen monitor", display_preview.c_str())) {
+        if (displays_stale) {
+            displays = Frontend::ListDisplays(); // refreshed each time the list opens
+            displays_stale = false;
+        }
+        if (Selectable("Automatic (the monitor the window is on)", chosen_display.empty())) {
+            EmulatorSettings.SetFullScreenDisplay("");
+        }
+        for (const auto& d : displays) {
+            const std::string label = d.name + "  (" + std::to_string(d.width) + " x " +
+                                      std::to_string(d.height) + (d.primary ? ", main)" : ")");
+            if (Selectable(label.c_str(), d.name == chosen_display)) {
+                EmulatorSettings.SetFullScreenDisplay(d.name);
+                SDL_Event event;
+                SDL_memset(&event, 0, sizeof(event));
+                event.type = SDL_EVENT_APPLY_FULLSCREEN_DISPLAY;
+                SDL_PushEvent(&event);
+            }
+        }
+        EndCombo();
+    } else {
+        displays_stale = true;
+    }
+    TextDisabled("Moves the game there at once while in fullscreen.");
 
     // ---- Needs a restart ----
     SeparatorText("Applies after restarting the game");
@@ -615,17 +617,180 @@ void DrawPerformancePanel() {
         EndCombo();
     }
     Text("Running at %u x %u.", start_w, start_h);
-    if (cur_w != start_w || cur_h != start_h) {
-        SameLine();
-        TextColored(ImVec4(1.0f, 0.8f, 0.2f, 1.0f), "Save, then restart to use %u x %u.", cur_w,
-                    cur_h);
+    DrawRestartNote(cur_w != start_w || cur_h != start_h);
+
+    // GPU (Vulkan physical device). The list and the running one are read once.
+    static std::vector<std::string> gpu_names;
+    static int running_gpu = -1;
+    static const s32 start_gpu_id = EmulatorSettings.GetGpuId();
+    if (gpu_names.empty()) {
+        const auto& instance = presenter->GetInstance();
+        const auto devices = instance.GetPhysicalDevices();
+        for (size_t i = 0; i < devices.size(); ++i) {
+            gpu_names.emplace_back(devices[i].getProperties().deviceName.data());
+            if (devices[i] == instance.GetPhysicalDevice()) {
+                running_gpu = static_cast<int>(i);
+            }
+        }
+    }
+    const s32 gpu_id = EmulatorSettings.GetGpuId();
+    const std::string gpu_preview =
+        gpu_id >= 0 && gpu_id < s32(gpu_names.size())
+            ? gpu_names[gpu_id]
+            : std::string("Automatic (fastest GPU)");
+    if (BeginCombo("Graphics card", gpu_preview.c_str())) {
+        if (Selectable("Automatic (fastest GPU)", gpu_id < 0)) {
+            EmulatorSettings.SetGpuId(-1);
+        }
+        for (int i = 0; i < int(gpu_names.size()); ++i) {
+            PushID(i);
+            if (Selectable(gpu_names[i].c_str(), gpu_id == i)) {
+                EmulatorSettings.SetGpuId(i);
+            }
+            PopID();
+        }
+        EndCombo();
+    }
+    if (running_gpu >= 0) {
+        Text("Running on %s.", gpu_names[running_gpu].c_str());
+    }
+    DrawRestartNote(gpu_id != start_gpu_id);
+}
+
+void DrawAudioTab() {
+    SeparatorText("Applies immediately");
+    bool muted = EmulatorSettings.IsAudioMuted();
+    if (Checkbox("Mute the game", &muted)) {
+        EmulatorSettings.SetAudioMuted(muted);
+    }
+    BeginDisabled(muted);
+    int volume = EmulatorSettings.GetVolumeSlider();
+    if (SliderInt("Volume", &volume, 0, 200, "%d %%")) {
+        EmulatorSettings.SetVolumeSlider(volume);
+    }
+    EndDisabled();
+
+    SeparatorText("Output device");
+    if (EmulatorSettings.GetAudioBackend() != AudioBackend::SDL) {
+        TextDisabled("Choosing a device here needs the SDL audio backend (config.json).");
+        return;
+    }
+    static std::vector<std::string> devices;
+    static bool devices_stale = true;
+    const std::string current = EmulatorSettings.GetSDLMainOutputDevice();
+    const bool is_default = current.empty() || current == "Default Device";
+    const char* default_label = "Windows default (follows Windows)";
+    if (BeginCombo("Speakers / headphones", is_default ? default_label : current.c_str())) {
+        if (devices_stale) { // refreshed each time the list opens
+            devices.clear();
+            int count = 0;
+            if (SDL_AudioDeviceID* ids = SDL_GetAudioPlaybackDevices(&count)) {
+                for (int i = 0; i < count; ++i) {
+                    if (const char* name = SDL_GetAudioDeviceName(ids[i])) {
+                        devices.emplace_back(name);
+                    }
+                }
+                SDL_free(ids);
+            }
+            devices_stale = false;
+        }
+        std::string picked;
+        if (Selectable(default_label, is_default)) {
+            picked = "Default Device";
+        }
+        for (int i = 0; i < int(devices.size()); ++i) {
+            PushID(i);
+            if (Selectable(devices[i].c_str(), !is_default && devices[i] == current)) {
+                picked = devices[i];
+            }
+            PopID();
+        }
+        if (!picked.empty() && picked != current) {
+            EmulatorSettings.SetSDLMainOutputDevice(picked);
+            Libraries::AudioOut::ReopenSdlOutputDevices();
+        }
+        EndCombo();
+    } else {
+        devices_stale = true;
+    }
+    TextDisabled("Switches at once. Save as default to keep it after a restart.");
+}
+
+void DrawAccountTab() {
+    SeparatorText("Online account");
+    TextUnformatted(PortAccount::StatusLine().c_str());
+    if (Button("Open account page")) {
+        show_account_window = true;
+    }
+    TextDisabled("Sign in, create an account or sign out there.");
+}
+
+void DrawAutopilotTab() {
+    // Test autopilot (NHLPORT_AUTOPILOT sets the start values).
+    SeparatorText("Test autopilot");
+    bool autopilot = Libraries::Pad::AutopilotEnabled();
+    if (Checkbox("Autopilot", &autopilot)) {
+        Libraries::Pad::SetAutopilotEnabled(autopilot);
+    }
+    BeginDisabled(!autopilot);
+    static constexpr std::array<const char*, 3> autopilot_modes = {"Menus only", "In-game only",
+                                                                   "Menus and in-game"};
+    int autopilot_mode = static_cast<int>(Libraries::Pad::GetAutopilotMode());
+    if (Combo("Autopilot acts in", &autopilot_mode, autopilot_modes.data(),
+              int(autopilot_modes.size()))) {
+        Libraries::Pad::SetAutopilotMode(static_cast<Libraries::Pad::AutopilotMode>(autopilot_mode));
+    }
+    EndDisabled();
+    TextDisabled("Menus: taps Cross. In a match: skates toward the net and shoots.");
+    TextDisabled("The game is now %s.",
+                 Libraries::Pad::AutopilotInMatch() ? "in a match" : "in menus");
+    if (const int left = Libraries::Pad::AutopilotYieldSecondsLeft(); autopilot && left > 0) {
+        TextColored(ImVec4(1.0f, 0.8f, 0.2f, 1.0f),
+                    "Paused: your controller is in use (resumes %d s after you stop).", left);
+    } else {
+        TextDisabled("Using your controller pauses it for 30 s.");
+    }
+}
+
+void DrawPerformancePanel() {
+    auto& r = perf_readout;
+    r.Update();
+
+    SetNextWindowPos(ImVec2(20.0f, 20.0f), ImGuiCond_FirstUseEver);
+    SetNextWindowSize(ImVec2(470.0f, 0.0f), ImGuiCond_FirstUseEver);
+    if (!Begin("Settings  (Home to close)", &show_perf_panel,
+               ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_NoDocking |
+                   ImGuiWindowFlags_NoNav)) {
+        End();
+        return;
     }
 
-    // ---- Save ----
+    if (BeginTabBar("##settings_tabs")) {
+        if (BeginTabItem("Graphics")) {
+            DrawGraphicsTab();
+            EndTabItem();
+        }
+        if (BeginTabItem("Audio")) {
+            DrawAudioTab();
+            EndTabItem();
+        }
+        if (BeginTabItem("Account")) {
+            DrawAccountTab();
+            EndTabItem();
+        }
+        if (BeginTabItem("Autopilot")) {
+            DrawAutopilotTab();
+            EndTabItem();
+        }
+        EndTabBar();
+    }
+
+    // ---- Save (all tabs) ----
     Separator();
     static float saved_at = -10.0f;
     static bool save_ok = true;
     if (Button("Save as default")) {
+        auto& fsr = presenter->GetFsrSettingsRef();
         EmulatorSettings.SetFsrEnabled(fsr.enable);
         EmulatorSettings.SetRcasEnabled(fsr.use_rcas);
         EmulatorSettings.SetRcasAttenuation(static_cast<int>(fsr.rcas_attenuation * 1000));

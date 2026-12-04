@@ -316,7 +316,7 @@ static void SpatialUpdateVolumeLocked(Port& port) {
     }
     port.last_volume_check_us = now;
 
-    const float slider_gain = EmulatorSettings.GetVolumeSlider() * 0.01f;
+    const float slider_gain = EmulatorSettings.GetOutputVolume() * 0.01f;
     if (std::abs(slider_gain - port.current_gain) < 0.001f) {
         return;
     }
@@ -430,7 +430,7 @@ static bool EnsureSpatial(Port& port) {
         return false;
     }
 
-    const float slider_gain = EmulatorSettings.GetVolumeSlider() * 0.01f;
+    const float slider_gain = EmulatorSettings.GetOutputVolume() * 0.01f;
     alSourcef(port.bed.source, AL_GAIN, slider_gain);
     port.current_gain = slider_gain;
     if (port.direct_channels_supported) {

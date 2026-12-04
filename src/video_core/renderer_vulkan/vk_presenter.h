@@ -73,6 +73,10 @@ public:
         return pp_settings;
     }
 
+    const Instance& GetInstance() const {
+        return instance;
+    }
+
     HostPasses::FsrPass::Settings& GetFsrSettingsRef() {
         return fsr_settings;
     }

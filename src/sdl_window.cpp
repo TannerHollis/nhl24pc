@@ -11,6 +11,7 @@
 #endif
 #include <windows.h>
 #endif
+#include <algorithm>
 #include <SDL3/SDL_events.h>
 #include <SDL3/SDL_hints.h>
 #include <SDL3/SDL_init.h>
@@ -94,6 +95,68 @@ static OrbisPadButtonDataOffset SDLGamepadToOrbisButton(u8 button) {
     }
 }
 
+std::vector<DisplayChoice> ListDisplays() {
+    std::vector<DisplayChoice> out;
+    int count = 0;
+    SDL_DisplayID* ids = SDL_GetDisplays(&count);
+    if (!ids) {
+        return out;
+    }
+    std::vector<std::string> base_names;
+    const SDL_DisplayID primary = SDL_GetPrimaryDisplay();
+    for (int i = 0; i < count; ++i) {
+        const char* n = SDL_GetDisplayName(ids[i]);
+        const std::string base = n && *n ? n : "Display";
+        const int repeat = 1 + static_cast<int>(std::count(base_names.begin(), base_names.end(), base));
+        base_names.push_back(base);
+        DisplayChoice c;
+        c.id = ids[i];
+        c.name = repeat > 1 ? base + " #" + std::to_string(repeat) : base;
+        SDL_Rect bounds{};
+        if (SDL_GetDisplayBounds(ids[i], &bounds)) {
+            c.width = bounds.w;
+            c.height = bounds.h;
+        }
+        c.primary = ids[i] == primary;
+        out.push_back(std::move(c));
+    }
+    SDL_free(ids);
+    return out;
+}
+
+u32 FindFullscreenDisplay() {
+    const std::string wanted = EmulatorSettings.GetFullScreenDisplay();
+    if (wanted.empty()) {
+        return 0;
+    }
+    for (const auto& d : ListDisplays()) {
+        if (d.name == wanted) {
+            return d.id;
+        }
+    }
+    return 0;
+}
+
+// Moves the window onto the monitor chosen for fullscreen (overlay Graphics tab) and, for
+// exclusive fullscreen, uses that monitor's desktop mode. No-op when nothing is chosen or the
+// monitor is gone (then fullscreen uses the monitor the window is on, as before).
+static void PlaceOnFullscreenDisplay(SDL_Window* window) {
+    const SDL_DisplayID id = FindFullscreenDisplay();
+    if (id == 0) {
+        return;
+    }
+    if (SDL_GetDisplayForWindow(window) != id) {
+        SDL_SetWindowPosition(window, SDL_WINDOWPOS_CENTERED_DISPLAY(id),
+                              SDL_WINDOWPOS_CENTERED_DISPLAY(id));
+        SDL_SyncWindow(window);
+    }
+    if (EmulatorSettings.GetFullScreenMode() == "Fullscreen") {
+        if (const SDL_DisplayMode* mode = SDL_GetDesktopDisplayMode(id)) {
+            SDL_SetWindowFullscreenMode(window, mode);
+        }
+    }
+}
+
 static Uint32 SDLCALL PollControllers(void* userdata, SDL_TimerID timer_id, Uint32 interval) {
     auto* controllers = reinterpret_cast<Input::GameControllers*>(userdata);
     for (size_t i = 0; i < 4; ++i) {
@@ -130,8 +193,13 @@ WindowSDL::WindowSDL(s32 width_, s32 height_, Input::GameControllers* controller
     SDL_PropertiesID props = SDL_CreateProperties();
     SDL_SetStringProperty(props, SDL_PROP_WINDOW_CREATE_TITLE_STRING,
                           std::string(window_title).c_str());
-    SDL_SetNumberProperty(props, SDL_PROP_WINDOW_CREATE_X_NUMBER, SDL_WINDOWPOS_CENTERED);
-    SDL_SetNumberProperty(props, SDL_PROP_WINDOW_CREATE_Y_NUMBER, SDL_WINDOWPOS_CENTERED);
+    // nhlport: starting in fullscreen on a chosen monitor = create the window on it.
+    const SDL_DisplayID start_display =
+        EmulatorSettings.IsFullScreen() ? FindFullscreenDisplay() : SDL_DisplayID{0};
+    const int start_pos = start_display ? int(SDL_WINDOWPOS_CENTERED_DISPLAY(start_display))
+                                        : int(SDL_WINDOWPOS_CENTERED);
+    SDL_SetNumberProperty(props, SDL_PROP_WINDOW_CREATE_X_NUMBER, start_pos);
+    SDL_SetNumberProperty(props, SDL_PROP_WINDOW_CREATE_Y_NUMBER, start_pos);
     SDL_SetNumberProperty(props, SDL_PROP_WINDOW_CREATE_WIDTH_NUMBER, width);
     SDL_SetNumberProperty(props, SDL_PROP_WINDOW_CREATE_HEIGHT_NUMBER, height);
     SDL_SetNumberProperty(props, "flags", SDL_WINDOW_VULKAN);
@@ -275,10 +343,23 @@ void WindowSDL::WaitEvent() {
         if (SDL_GetWindowFlags(window) & SDL_WINDOW_FULLSCREEN) {
             SDL_SetWindowFullscreen(window, 0);
         } else {
+            PlaceOnFullscreenDisplay(window);
             SDL_SetWindowFullscreen(window, SDL_WINDOW_FULLSCREEN);
         }
         break;
     }
+    case SDL_EVENT_APPLY_FULLSCREEN_DISPLAY:
+        // The overlay picked another monitor: move there now if in fullscreen, otherwise it
+        // applies the next time fullscreen is entered.
+        if ((SDL_GetWindowFlags(window) & SDL_WINDOW_FULLSCREEN) &&
+            FindFullscreenDisplay() != 0 &&
+            SDL_GetDisplayForWindow(window) != FindFullscreenDisplay()) {
+            SDL_SetWindowFullscreen(window, false);
+            SDL_SyncWindow(window);
+            PlaceOnFullscreenDisplay(window);
+            SDL_SetWindowFullscreen(window, true);
+        }
+        break;
     case SDL_EVENT_TOGGLE_PAUSE:
         if (DebugState.IsGuestThreadsPaused()) {
             LOG_INFO(Frontend, "Game Resumed");

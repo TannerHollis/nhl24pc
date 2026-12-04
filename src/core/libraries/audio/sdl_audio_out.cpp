@@ -5,6 +5,7 @@
 #include <atomic>
 #include <cstring>
 #include <memory>
+#include <mutex>
 #include <thread>
 #include <SDL3/SDL_audio.h>
 #include <SDL3/SDL_hints.h>
@@ -24,6 +25,13 @@
 #define SDL_INVALID_AUDIODEVICEID 0
 
 namespace Libraries::AudioOut {
+
+// nhlport: bumped when the overlay's Audio tab picks another output device.
+static std::atomic<u32> g_output_device_generation{0};
+
+void ReopenSdlOutputDevices() {
+    g_output_device_generation.fetch_add(1, std::memory_order_acq_rel);
+}
 
 // Volume constants
 constexpr float VOLUME_0DB = 32768.0f; // 1 << 15
@@ -73,6 +81,10 @@ public:
     }
 
     void Output(void* ptr) override {
+        if (device_generation != g_output_device_generation.load(std::memory_order_acquire))
+            [[unlikely]] {
+            ReopenDevice();
+        }
         if (!stream || !internal_buffer || !convert) [[unlikely]] {
             // No device: the samples go nowhere, but the call still takes one buffer's worth of
             // time, as the hardware's does. Returning at once let audio threads spin, one of them
@@ -104,6 +116,7 @@ public:
     }
 
     void SetVolume(const std::array<int, 8>& ch_volumes) override {
+        std::scoped_lock lock{stream_mutex}; // the output thread may be reopening the stream
         if (!stream) [[unlikely]] {
             return;
         }
@@ -117,7 +130,7 @@ public:
         }
         game_gain.store(max_channel_gain, std::memory_order_release);
 
-        const float slider_gain = EmulatorSettings.GetVolumeSlider() * 0.01f; // Faster than /100.0f
+        const float slider_gain = EmulatorSettings.GetOutputVolume() * 0.01f; // Faster than /100.0f
         const float total_gain = max_channel_gain * slider_gain;
 
         const float current = current_gain.load(std::memory_order_acquire);
@@ -142,6 +155,8 @@ public:
 
 private:
     bool Initialize(OrbisAudioOutPort type) {
+        port_type = type;
+        device_generation = g_output_device_generation.load(std::memory_order_acquire);
         // Calculate timing parameters
         period_us = (1000000ULL * buffer_frames + sample_rate / 2) / sample_rate;
 
@@ -163,7 +178,7 @@ private:
         }
 
         // Initialize current gain
-        current_gain.store(EmulatorSettings.GetVolumeSlider() * 0.01f, std::memory_order_relaxed);
+        current_gain.store(EmulatorSettings.GetOutputVolume() * 0.01f, std::memory_order_relaxed);
 
         if (!OpenDevice(type)) {
             FreeAlignedBuffer();
@@ -177,6 +192,29 @@ private:
 
         CalculateQueueThreshold();
         return true;
+    }
+
+    // Runs on the output thread: closes the stream and opens a new one on the device the
+    // settings name now. The guest buffer and timing stay as they are.
+    void ReopenDevice() {
+        device_generation = g_output_device_generation.load(std::memory_order_acquire);
+        if (!internal_buffer) {
+            return;
+        }
+        std::scoped_lock lock{stream_mutex};
+        if (stream) {
+            SDL_DestroyAudioStream(stream);
+            stream = nullptr;
+        }
+        ps4_downmix = false;
+        internal_buffer_size = buffer_frames * sizeof(float) * num_channels;
+        convert = nullptr;
+        if (!OpenDevice(port_type) || !SelectConverter()) {
+            LOG_ERROR(Lib_AudioOut, "Could not reopen the audio output on the new device");
+            return;
+        }
+        CalculateQueueThreshold();
+        LOG_INFO(Lib_AudioOut, "Audio output moved to '{}'", GetDeviceName(port_type));
     }
 
     void Cleanup() {
@@ -208,7 +246,7 @@ private:
         last_volume_check_time = current_time;
 
         const float config_volume =
-            EmulatorSettings.GetVolumeSlider() * 0.01f * game_gain.load(std::memory_order_acquire);
+            EmulatorSettings.GetOutputVolume() * 0.01f * game_gain.load(std::memory_order_acquire);
         const float stored_gain = current_gain.load(std::memory_order_acquire);
 
         // Only update if the difference is significant
@@ -660,6 +698,11 @@ private:
     // SDL audio stream
     SDL_AudioStream* stream{nullptr};
     u32 queue_threshold{0};
+
+    // nhlport: live device switch (ReopenSdlOutputDevices).
+    OrbisAudioOutPort port_type{};
+    u32 device_generation{0};
+    std::mutex stream_mutex;
 };
 
 std::unique_ptr<PortBackend> SDLAudioOut::Open(PortOut& port) {

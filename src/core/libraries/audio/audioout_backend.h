@@ -26,6 +26,10 @@ public:
     virtual std::unique_ptr<PortBackend> Open(PortOut& port) = 0;
 };
 
+/// nhlport: every open SDL output port reopens its stream on the configured output device
+/// (EmulatorSettings SDLMainOutputDevice / SDLPadSpkOutputDevice) on its next output.
+void ReopenSdlOutputDevices();
+
 class SDLAudioOut final : public AudioOutBackend {
 public:
     std::unique_ptr<PortBackend> Open(PortOut& port) override;
