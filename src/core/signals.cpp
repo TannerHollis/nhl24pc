@@ -10,6 +10,7 @@
 #include "core/libraries/kernel/kernel.h"
 #include "core/libraries/kernel/threads/exception.h"
 #include "core/libraries/pad/pad.h"
+#include "core/port_score_report.h"
 #include "core/signals.h"
 #include "emulator.h"
 
@@ -166,6 +167,9 @@ struct GuestBreakpoint {
     u32 hits;
     u64 unpatched_ms;
     u32 lost;
+    // A score report hook stays armed; without `diagnostic` it does nothing but report.
+    bool report_hook = false;
+    bool diagnostic = true;
 };
 static std::vector<GuestBreakpoint> g_guest_breakpoints;
 static std::mutex g_guest_breakpoint_mutex;
@@ -635,6 +639,22 @@ static bool HandleGuestBreakpoint(EXCEPTION_POINTERS* pExp) noexcept {
             continue;
         }
         const auto* c = pExp->ContextRecord;
+        if (it->report_hook) {
+            const auto roots =
+                ScoreReport::OnHook(g_guest_eboot_base, address - g_guest_eboot_base, c->Rdi);
+            if (!roots.empty()) {
+                WriteGuestMemorySnapshot(c, roots);
+            }
+            if (!it->diagnostic) {
+                PatchGuestByte(address, it->original);
+                it->unpatched_ms = SteadyMilliseconds();
+                ++it->hits;
+                t_guest_breakpoint_pending = address;
+                pExp->ContextRecord->Rip = address;
+                pExp->ContextRecord->EFlags |= 0x100;
+                return true;
+            }
+        }
         LOG_CRITICAL(Debug,
                      "guest breakpoint {:#x}: rax={:#x} rbx={:#x} rcx={:#x} rdx={:#x} rsi={:#x} "
                      "rdi={:#x} rbp={:#x} rsp={:#x} r8={:#x} r9={:#x} r12={:#x} r13={:#x} "
@@ -830,7 +850,7 @@ static bool HandleGuestBreakpoint(EXCEPTION_POINTERS* pExp) noexcept {
         it->unpatched_ms = SteadyMilliseconds();
         pExp->ContextRecord->Rip = address;
         const bool first_hit = it->hits == 0;
-        if (++it->hits < g_guest_breakpoint_rearm) {
+        if (++it->hits < g_guest_breakpoint_rearm || it->report_hook) {
             t_guest_breakpoint_pending = address;
             pExp->ContextRecord->EFlags |= 0x100;
         } else {
@@ -864,9 +884,40 @@ static void SweepGuestBreakpoints() {
     }
 }
 
+static void ArmScoreReportHooks(u64 eboot_base) {
+    static constexpr u8 Prologue[] = {0x55, 0x48, 0x89, 0xe5};
+    constexpr u64 Hooks[] = {ScoreReport::ModuleInitHook, ScoreReport::PostGameHook};
+    const auto find = [](u64 address) {
+        return std::ranges::find(g_guest_breakpoints, address, &GuestBreakpoint::address);
+    };
+    for (const u64 offset : Hooks) {
+        u8 bytes[sizeof(Prologue)] = {};
+        if (ReadGuestMemory(eboot_base + offset, bytes, sizeof(bytes))) {
+            if (const auto it = find(eboot_base + offset); it != g_guest_breakpoints.end()) {
+                bytes[0] = it->original;
+            }
+        }
+        if (std::memcmp(bytes, Prologue, sizeof(Prologue)) != 0) {
+            LOG_ERROR(Debug, "score report off: no function at eboot+{:#x} (other game version?)",
+                      offset);
+            return;
+        }
+    }
+    for (const u64 offset : Hooks) {
+        const u64 address = eboot_base + offset;
+        if (const auto it = find(address); it != g_guest_breakpoints.end()) {
+            it->report_hook = true;
+            continue;
+        }
+        g_guest_breakpoints.push_back({address, *reinterpret_cast<u8*>(address), 0, 0, 0, true, false});
+        PatchGuestByte(address, 0xCC);
+    }
+    LOG_CRITICAL(Debug, "score report on");
+}
+
 void ArmGuestBreakpoints(u64 eboot_base) {
     const char* list = std::getenv("NHLPORT_BREAK");
-    if (!list) {
+    if (!list && !ScoreReport::Enabled()) {
         return;
     }
     if (const char* rearm = std::getenv("NHLPORT_BREAK_REARM")) {
@@ -874,7 +925,7 @@ void ArmGuestBreakpoints(u64 eboot_base) {
     }
     std::scoped_lock lock{g_guest_breakpoint_mutex};
     g_guest_eboot_base = eboot_base;
-    for (const char* p = list; *p;) {
+    for (const char* p = list ? list : ""; *p;) {
         char* end;
         const u64 offset = std::strtoull(p, &end, 16);
         if (end == p) {
@@ -885,6 +936,9 @@ void ArmGuestBreakpoints(u64 eboot_base) {
         PatchGuestByte(address, 0xCC);
         LOG_CRITICAL(Debug, "guest breakpoint armed at eboot+{:#x} ({:#x})", offset, address);
         p = *end == ',' ? end + 1 : end;
+    }
+    if (ScoreReport::Enabled()) {
+        ArmScoreReportHooks(eboot_base);
     }
     const char* sweep = std::getenv("NHLPORT_BREAK_SWEEP");
     if (!sweep || *sweep != '0') {

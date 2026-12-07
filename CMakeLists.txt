@@ -1012,6 +1012,8 @@ set(CORE src/core/aerolib/stubs.cpp
          src/core/module.cpp
          src/core/module.h
          src/core/platform.h
+         src/core/port_score_report.cpp
+         src/core/port_score_report.h
          src/core/signals.cpp
          src/core/signals.h
          src/core/thread.cpp
