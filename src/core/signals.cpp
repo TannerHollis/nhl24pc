@@ -9,6 +9,7 @@
 #include "core/cpu_patches.h" // Windows static guest red-zone protection
 #include "core/libraries/kernel/kernel.h"
 #include "core/libraries/kernel/threads/exception.h"
+#include "core/libraries/pad/pad.h"
 #include "core/signals.h"
 #include "emulator.h"
 
@@ -16,10 +17,12 @@
 #include <windows.h>
 #include <dbghelp.h>
 #include <tlhelp32.h>
+#include <algorithm>
 #include <chrono>
 #include <cstdlib>
 #include <cstring>
 #include <mutex>
+#include <thread>
 #include <unordered_set>
 #include <vector>
 #include "common/path_util.h"
@@ -74,9 +77,11 @@ static void WriteCrashDump(EXCEPTION_POINTERS* pExp) noexcept {
 // nhlport: guest stacks are not thread stacks, so the minidump misses them. Save the faulting
 // frame plus everything reachable from it by pointer (breadth first, bounded) as raw records:
 // u64 address, u32 length, bytes. Registers come first as a record at address 0.
-static void WriteGuestMemorySnapshot(const CONTEXT* ctx) noexcept {
+static void WriteGuestMemorySnapshot(const CONTEXT* ctx, const std::vector<u64>& extra_roots = {},
+                                     u32 near_depth = 2, size_t max_near_bytes = 48ULL << 20,
+                                     size_t max_regions = 250000) noexcept {
     constexpr u32 Chunk = 0x100;
-    constexpr size_t MaxRegions = 250000;
+    const size_t MaxRegions = max_regions;
     const auto stamp = std::chrono::duration_cast<std::chrono::seconds>(
                            std::chrono::system_clock::now().time_since_epoch())
                            .count();
@@ -101,8 +106,8 @@ static void WriteGuestMemorySnapshot(const CONTEXT* ctx) noexcept {
     // Objects near the frame are read whole (large objects keep members far from their start);
     // deeper ones only by their first Chunk bytes.
     constexpr u32 NearChunk = 0x1000;
-    constexpr u32 NearDepth = 2;
-    constexpr size_t MaxNearBytes = 48ULL << 20;
+    const u32 NearDepth = near_depth;
+    const size_t MaxNearBytes = max_near_bytes;
     size_t written_bytes = 0;
     struct Region {
         u64 addr;
@@ -118,6 +123,9 @@ static void WriteGuestMemorySnapshot(const CONTEXT* ctx) noexcept {
         }
         queue.push_back({addr, depth});
     };
+    for (const u64 r : extra_roots) {
+        push(r, 0);
+    }
     for (u64 a = (ctx->Rsp & ~u64{0xF}) - 0x200; a < ctx->Rbp + 0x400; a += Chunk) {
         push(a, 0);
     }
@@ -156,6 +164,8 @@ struct GuestBreakpoint {
     u64 address;
     u8 original;
     u32 hits;
+    u64 unpatched_ms;
+    u32 lost;
 };
 static std::vector<GuestBreakpoint> g_guest_breakpoints;
 static std::mutex g_guest_breakpoint_mutex;
@@ -201,6 +211,12 @@ static void PatchGuestByte(u64 address, u8 value) {
     *p = value;
     VirtualProtect(p, 1, old, &old);
     FlushInstructionCache(GetCurrentProcess(), p, 1);
+}
+
+static u64 SteadyMilliseconds() {
+    return std::chrono::duration_cast<std::chrono::milliseconds>(
+               std::chrono::steady_clock::now().time_since_epoch())
+        .count();
 }
 
 // nhlport: hardware write watchpoints. NHLPORT_WATCH_AT=<eboot offset of a guest breakpoint>
@@ -329,6 +345,287 @@ static bool HandleGuestWatch(EXCEPTION_POINTERS* pExp) noexcept {
     return true;
 }
 
+static bool ReadGuestMemory(u64 address, void* out, size_t len) {
+    SIZE_T got = 0;
+    return address && ReadProcessMemory(GetCurrentProcess(), reinterpret_cast<void*>(address), out, len, &got) &&
+           got == len;
+}
+
+// nhlport diagnostic (NHLPORT_CLEANUP_WALK = the offset of WaitForServiceRequestToCleanup's action body):
+// logs every ServiceRequest::ContextEntry of the object in rdi that still has outstanding response handlers,
+// with each node of its hash map (key, raw bytes, and any pointer in them that leads to printable text).
+static u32 LogCleanupContexts(u64 object, std::vector<u64>* roots = nullptr) {
+    u32 pending = 0;
+    u64 begin = 0;
+    u64 end = 0;
+    if (!ReadGuestMemory(object + 0xd0, &begin, 8) || !ReadGuestMemory(object + 0xd8, &end, 8) || end < begin) {
+        return 0;
+    }
+    const u64 count = (end - begin) / 0x48;
+    for (u64 i = 0; i < count && i < 64; ++i) {
+        const u64 entry = begin + i * 0x48;
+        u64 buckets = 0;
+        u32 bucket_count = 0;
+        u32 elements = 0;
+        ReadGuestMemory(entry + 0x10, &buckets, 8);
+        ReadGuestMemory(entry + 0x18, &bucket_count, 4);
+        ReadGuestMemory(entry + 0x1c, &elements, 4);
+        LOG_CRITICAL(Debug, "cleanup context {} entry={:#x} buckets={} elements={}", i, entry, bucket_count,
+                     elements);
+        if (!elements || !buckets) {
+            continue;
+        }
+        u64 node = 0;
+        for (u32 b = 0; b < bucket_count && b < 4096 && !node; ++b) {
+            ReadGuestMemory(buckets + 8ull * b, &node, 8);
+        }
+        for (u32 n = 0; node && n < elements && n < 64; ++n) {
+            u64 raw[8] = {};
+            if (!ReadGuestMemory(node, raw, sizeof(raw))) {
+                break;
+            }
+            std::string text;
+            for (const u64 value : raw) {
+                char buffer[64] = {};
+                if (value > 0x10000 && ReadGuestMemory(value, buffer, sizeof(buffer) - 1)) {
+                    size_t length = 0;
+                    while (length < sizeof(buffer) - 1 && buffer[length] >= 0x20 && buffer[length] < 0x7f) {
+                        ++length;
+                    }
+                    if (length >= 4) {
+                        text += fmt::format(" [{:#x}]=\"{}\"", value, std::string_view{buffer, length});
+                    }
+                }
+            }
+            LOG_CRITICAL(Debug,
+                         "cleanup context {} node {:#x}: key={:#x} words {:#x} {:#x} {:#x} {:#x} {:#x} {:#x} {:#x}{}", i,
+                         node, raw[0], raw[1], raw[2], raw[3], raw[4], raw[5], raw[6], raw[7], text);
+            ++pending;
+            if (roots) {
+                roots->push_back(node);
+                roots->push_back(entry);
+            }
+            for (int w = 0; w < 8; ++w) {
+                u8 dump[128] = {};
+                if (raw[w] <= 0x10000 || !ReadGuestMemory(raw[w], dump, sizeof(dump))) {
+                    continue;
+                }
+                if (roots) {
+                    roots->push_back(raw[w]);
+                }
+                std::string hex;
+                std::string ascii;
+                for (const u8 byte : dump) {
+                    hex += fmt::format("{:02x}", byte);
+                    ascii += byte >= 0x20 && byte < 0x7f ? static_cast<char>(byte) : '.';
+                }
+                LOG_CRITICAL(Debug, "cleanup context {} node {:#x} word{} -> {:#x}: {} | {}", i, node, w, raw[w], hex,
+                             ascii);
+            }
+            node = raw[7];
+        }
+    }
+    return pending;
+}
+
+static bool g_issue_snapshot_armed = false;
+
+static void CollectLuaKeyRoots(std::vector<u64>& roots) noexcept {
+    static constexpr std::string_view Keys[] = {
+        "mMatchMakingSettingsReadyCB", "mShouldRefresh", "mGameStateData",
+        "mGameSetupService",           "mAllDataReady",  "mIsSearchingMatch",
+    };
+    constexpr u64 ScanLow = 0x1000000000ULL;
+    constexpr u64 ScanHigh = 0x1400000000ULL;
+    constexpr size_t Block = 4 << 20;
+    constexpr size_t MaxNodes = 200;
+    std::vector<u8> buf(Block + 64);
+    const auto scan = [&](auto&& visit) {
+        MEMORY_BASIC_INFORMATION mbi;
+        for (u64 a = ScanLow; a < ScanHigh &&
+                              VirtualQuery(reinterpret_cast<void*>(a), &mbi, sizeof(mbi));
+             a = reinterpret_cast<u64>(mbi.BaseAddress) + mbi.RegionSize) {
+            if (mbi.State != MEM_COMMIT || (mbi.Protect & (PAGE_GUARD | PAGE_NOACCESS)) ||
+                !(mbi.Protect & (PAGE_READWRITE | PAGE_WRITECOPY | PAGE_EXECUTE_READWRITE))) {
+                continue;
+            }
+            const u64 end = std::min<u64>(reinterpret_cast<u64>(mbi.BaseAddress) + mbi.RegionSize, ScanHigh);
+            for (u64 p = std::max<u64>(a, reinterpret_cast<u64>(mbi.BaseAddress)); p < end; p += Block) {
+                SIZE_T got = 0;
+                const size_t want = std::min<u64>(Block + 64, end - p);
+                if (!ReadProcessMemory(GetCurrentProcess(), reinterpret_cast<void*>(p), buf.data(), want, &got) ||
+                    !got) {
+                    continue;
+                }
+                visit(p, std::min<size_t>(got, Block), got);
+            }
+        }
+    };
+    std::vector<u64> strings;
+    scan([&](u64 base, size_t own, size_t got) {
+        const std::string_view view{reinterpret_cast<const char*>(buf.data()), got};
+        for (const std::string_view key : Keys) {
+            const std::string pattern = std::string{key} + '\0';
+            for (size_t at = view.find(pattern); at != std::string_view::npos && at < own;
+                 at = view.find(pattern, at + 1)) {
+                u8 header[32];
+                const u64 ts = base + at - 32;
+                if (ReadGuestMemory(ts, header, sizeof(header)) && header[12] == 4 &&
+                    header[15] == key.size()) {
+                    strings.push_back(ts);
+                }
+            }
+        }
+    });
+    scan([&](u64 base, size_t own, size_t) {
+        for (size_t o = 0; o + 8 <= own && roots.size() < MaxNodes * 3; o += 8) {
+            u64 v;
+            std::memcpy(&v, buf.data() + o, sizeof(v));
+            if (std::find(strings.begin(), strings.end(), v) == strings.end()) {
+                continue;
+            }
+            u64 node[4];
+            if (!ReadGuestMemory(base + o - 24, node, sizeof(node)) || static_cast<u32>(node[0]) != 0x44) {
+                continue;
+            }
+            roots.push_back(base + o - 24 - 0x800);
+            roots.push_back(base + o - 24);
+            roots.push_back(node[1]);
+        }
+    });
+    LOG_CRITICAL(Debug, "lua key roots: {} strings, {} roots", strings.size(), roots.size());
+}
+
+struct StructuredFrame {
+    u64 return_address;
+    u64 hook;
+    u64 regs[4];
+};
+static thread_local std::vector<StructuredFrame> t_structured_frames;
+
+static u64 StructuredHookOffset(const char* variable) {
+    const char* value = std::getenv(variable);
+    return value ? std::strtoull(value, nullptr, 16) : 0;
+}
+
+static std::string HexAt(u64 address, size_t len) {
+    std::vector<u8> bytes(len);
+    if (!address || !ReadGuestMemory(address, bytes.data(), len)) {
+        return "?";
+    }
+    std::string hex;
+    for (const u8 byte : bytes) {
+        hex += fmt::format("{:02x}", byte);
+    }
+    return hex;
+}
+
+static std::string ObjectFields(u64 object) {
+    std::string out;
+    for (const u64 offset : {0x80cULL, 0x7f8ULL, 0x800ULL, 0x818ULL}) {
+        u32 value = 0;
+        out += ReadGuestMemory(object + offset, &value, 4) ? fmt::format(" [{:#x}]={:#x}", offset, value)
+                                                          : fmt::format(" [{:#x}]=?", offset);
+    }
+    for (const u64 offset : {0x184ULL, 0x181ULL}) {
+        u8 value = 0;
+        out += ReadGuestMemory(object + offset, &value, 1) ? fmt::format(" [{:#x}]={:#x}", offset, value)
+                                                          : fmt::format(" [{:#x}]=?", offset);
+    }
+    return out;
+}
+
+static bool LogStructuredHook(const CONTEXT* c, u64 address, double t, u64* plant_return) {
+    const u64 offset = address - g_guest_eboot_base;
+    const struct {
+        const char* variable;
+        const char* name;
+        bool capture_return;
+    } hooks[] = {
+        {"NHLPORT_LOG_ENTRY", "entry", false},
+        {"NHLPORT_LOG_REQUIRED", "required-users", true},
+        {"NHLPORT_LOG_LEADER", "leader", true},
+    };
+    for (const auto& hook : hooks) {
+        const u64 hook_offset = StructuredHookOffset(hook.variable);
+        if (hook_offset && offset == hook_offset) {
+            LOG_CRITICAL(Debug,
+                         "nhl-struct {} enter t={:.3f} rdi={:#x} rsi={:#x} rdx={:#x} rcx={:#x} r8={:#x} "
+                         "| rdi:{} | rsi:{}",
+                         hook.name, t, c->Rdi, c->Rsi, c->Rdx, c->Rcx, c->R8, ObjectFields(c->Rdi),
+                         ObjectFields(c->Rsi));
+            if (hook.capture_return) {
+                u64 ret = 0;
+                if (ReadGuestMemory(c->Rsp, &ret, sizeof(ret))) {
+                    t_structured_frames.push_back({ret, hook_offset, {c->Rdi, c->Rsi, c->Rdx, c->Rcx}});
+                    *plant_return = ret;
+                }
+            }
+            return true;
+        }
+    }
+    for (auto frame = t_structured_frames.rbegin(); frame != t_structured_frames.rend(); ++frame) {
+        if (frame->return_address != address) {
+            continue;
+        }
+        LOG_CRITICAL(Debug,
+                     "nhl-struct return of {:#x} t={:.3f} rax={:#x} (eax={}) rdx={:#x} | at rax: {} | at rdx: {} "
+                     "| at entry rdi: {} | at entry rsi: {}",
+                     frame->hook, t, c->Rax, static_cast<s32>(c->Rax), c->Rdx, HexAt(c->Rax, 96),
+                     HexAt(c->Rdx, 48), HexAt(frame->regs[0], 96), HexAt(frame->regs[1], 48));
+        t_structured_frames.erase(std::next(frame).base());
+        return true;
+    }
+    return false;
+}
+
+static void LogObjectHook(const CONTEXT* c, u64 address, double t) {
+    const char* list = std::getenv("NHLPORT_LOG_OBJECTS");
+    if (!list) {
+        return;
+    }
+    const u64 offset = address - g_guest_eboot_base;
+    bool listed = false;
+    for (const char* p = list; *p;) {
+        char* end;
+        const u64 value = std::strtoull(p, &end, 16);
+        if (end == p) {
+            break;
+        }
+        listed |= value == offset;
+        p = *end == ',' ? end + 1 : end;
+    }
+    if (!listed) {
+        return;
+    }
+    const struct {
+        const char* name;
+        u64 value;
+    } registers[] = {
+        {"rdi", c->Rdi}, {"rsi", c->Rsi}, {"rdx", c->Rdx}, {"rbx", c->Rbx},
+        {"r12", c->R12}, {"r13", c->R13}, {"r14", c->R14}, {"r15", c->R15},
+    };
+    for (const auto& reg : registers) {
+        u64 vtable = 0;
+        u64 slot = 0;
+        if (reg.value > 0x10000 && ReadGuestMemory(reg.value, &vtable, sizeof(vtable)) && vtable > 0x10000) {
+            ReadGuestMemory(vtable + 0x40, &slot, sizeof(slot));
+        }
+        LOG_CRITICAL(Debug, "nhl-object {:#x} t={:.3f} {}={:#x} vtable={:#x} vtable+0x40={:#x} |{}",
+                     offset, t, reg.name, reg.value, vtable, slot, ObjectFields(reg.value));
+    }
+}
+
+static void PlantReturnBreakpoint(u64 address) {
+    for (const auto& bp : g_guest_breakpoints) {
+        if (bp.address == address) {
+            return;
+        }
+    }
+    g_guest_breakpoints.push_back({address, *reinterpret_cast<u8*>(address), 0, 0, 0});
+    PatchGuestByte(address, 0xCC);
+}
+
 static bool HandleGuestBreakpoint(EXCEPTION_POINTERS* pExp) noexcept {
     const u64 rip = pExp->ContextRecord->Rip;
     std::scoped_lock lock{g_guest_breakpoint_mutex};
@@ -344,6 +641,72 @@ static bool HandleGuestBreakpoint(EXCEPTION_POINTERS* pExp) noexcept {
                      "r14={:#x} r15={:#x}",
                      address, c->Rax, c->Rbx, c->Rcx, c->Rdx, c->Rsi, c->Rdi, c->Rbp, c->Rsp,
                      c->R8, c->R9, c->R12, c->R13, c->R14, c->R15);
+        if (const char* pause = std::getenv("NHLPORT_AUTOPILOT_PAUSE_BREAK");
+            pause && address - g_guest_eboot_base == std::strtoull(pause, nullptr, 16)) {
+            if (static_cast<u32>(c->Rsi) == 0 && static_cast<u32>(c->Rdx) == 2) {
+                Libraries::Pad::AutopilotNoteIntermission(true);
+            } else if (static_cast<u32>(c->Rsi) == 2) {
+                Libraries::Pad::AutopilotNoteIntermission(false);
+            } else if (static_cast<u32>(c->Rsi) == 0 && static_cast<u32>(c->Rcx) == 0x400) {
+                Libraries::Pad::AutopilotNoteEndOfGame();
+            }
+        }
+        if (const char* walk = std::getenv("NHLPORT_CLEANUP_WALK");
+            walk && address - g_guest_eboot_base == std::strtoull(walk, nullptr, 16)) {
+            static bool snapshot_taken = false;
+            std::vector<u64> roots;
+            const u32 pending = LogCleanupContexts(c->Rdi, &roots);
+            if (pending && !snapshot_taken && std::getenv("NHLPORT_CLEANUP_SNAPSHOT")) {
+                snapshot_taken = true;
+                roots.push_back(c->Rdi);
+                WriteGuestMemorySnapshot(c, roots);
+            }
+        }
+        if (const char* event = std::getenv("NHLPORT_EVENT_BREAK");
+            event && address - g_guest_eboot_base == std::strtoull(event, nullptr, 16)) {
+            static u32 settings_events = 0;
+            const char* nth = std::getenv("NHLPORT_ISSUE_AFTER_SETTINGS_EVENT");
+            if ((c->Rsi & 0xfff) == 0xbec && nth && ++settings_events == std::strtoul(nth, nullptr, 10)) {
+                g_issue_snapshot_armed = true;
+            }
+        }
+        if (const char* issue = std::getenv("NHLPORT_ISSUE_SNAPSHOT");
+            issue && address - g_guest_eboot_base == std::strtoull(issue, nullptr, 16)) {
+            static bool issue_snapshot_taken = false;
+            char descriptor[0x80] = {};
+            const char* only_player = std::getenv("NHLPORT_ISSUE_SNAPSHOT_PLAYER");
+            const char* this_player = std::getenv("NHLPORT_TRACE_PLAYER");
+            if (g_issue_snapshot_armed && !issue_snapshot_taken &&
+                (!only_player || (this_player && std::strcmp(only_player, this_player) == 0))) {
+                issue_snapshot_taken = true;
+                g_issue_snapshot_armed = false;
+                std::vector<u64> roots = {c->Rcx, c->Rdx, c->R8, c->Rsi, c->Rdi};
+                if (std::getenv("NHLPORT_ISSUE_SNAPSHOT_WIDE")) {
+                    CollectLuaKeyRoots(roots);
+                    WriteGuestMemorySnapshot(c, roots, 8, 400ULL << 20, 1000000);
+                } else {
+                    WriteGuestMemorySnapshot(c, roots);
+                }
+            } else if (!issue_snapshot_taken && !std::getenv("NHLPORT_ISSUE_AFTER_SETTINGS_EVENT") &&
+                ReadGuestMemory(c->Rcx, descriptor, sizeof(descriptor)) &&
+                std::string_view{descriptor, sizeof(descriptor)}.find("Players") != std::string_view::npos) {
+                issue_snapshot_taken = true;
+                WriteGuestMemorySnapshot(c, {c->Rcx, c->Rdx, c->R8, c->Rsi, c->Rdi});
+            }
+        }
+        if (const char* job = std::getenv("NHLPORT_AUTOPILOT_JOB_BREAK");
+            job && address - g_guest_eboot_base == std::strtoull(job, nullptr, 16)) {
+            char urn[96] = {};
+            SIZE_T got = 0;
+            ReadProcessMemory(GetCurrentProcess(), reinterpret_cast<void*>(c->Rsi), urn,
+                              sizeof(urn) - 1, &got);
+            const std::string_view name{urn};
+            if (name.starts_with("nhl-job:three-on-three:team:lines:get:")) {
+                Libraries::Pad::AutopilotNoteSelectPlayers();
+            } else if (name.starts_with("nhl-data:three-on-three:select-players:ready-flag:set:")) {
+                Libraries::Pad::AutopilotNoteSideReadied();
+            }
+        }
         // Argument strings (eastl string objects: inline text, or heap pointer when byte 15 has
         // its top bit set), for reading what a hooked function was asked.
         const auto arg_text = [](u64 p) -> std::string {
@@ -389,6 +752,15 @@ static bool HandleGuestBreakpoint(EXCEPTION_POINTERS* pExp) noexcept {
                 }
                 // A register may carry a hex displacement: rbp-0x80:96 dumps a stack local.
                 std::string reg(p, colon);
+                std::vector<s64> deref_disps;
+                if (const auto star = reg.find('*'); star != std::string::npos) {
+                    for (const char* q = reg.c_str() + star; *q == '*';) {
+                        char* next;
+                        deref_disps.push_back(static_cast<s64>(std::strtoull(q + 1, &next, 16)));
+                        q = next;
+                    }
+                    reg.resize(star);
+                }
                 s64 disp = 0;
                 if (const auto sign = reg.find_first_of("+-"); sign != std::string::npos) {
                     disp = static_cast<s64>(std::strtoull(reg.c_str() + sign + 1, nullptr, 16));
@@ -414,8 +786,21 @@ static bool HandleGuestBreakpoint(EXCEPTION_POINTERS* pExp) noexcept {
                 else if (reg == "r15") value = c->R15;
                 else if (reg == "rsp") value = c->Rsp;
                 else if (reg == "rbp") value = c->Rbp;
+                else if (reg == "eboot") value = g_guest_eboot_base;
                 if (value) {
                     value += static_cast<u64>(disp);
+                }
+                for (const s64 deref_disp : deref_disps) {
+                    if (!value) {
+                        break;
+                    }
+                    u64 pointee = 0;
+                    SIZE_T pointee_got = 0;
+                    value = ReadProcessMemory(GetCurrentProcess(), reinterpret_cast<void*>(value),
+                                              &pointee, sizeof(pointee), &pointee_got) &&
+                                    pointee_got == sizeof(pointee) && pointee
+                                ? pointee + static_cast<u64>(deref_disp)
+                                : 0;
                 }
                 std::vector<u8> bytes(len);
                 SIZE_T got = 0;
@@ -432,6 +817,9 @@ static bool HandleGuestBreakpoint(EXCEPTION_POINTERS* pExp) noexcept {
                 p = *end == ',' ? end + 1 : end;
             }
         }
+        u64 plant_return = 0;
+        LogStructuredHook(c, address, t, &plant_return);
+        LogObjectHook(c, address, t);
         if (const char* at = std::getenv("NHLPORT_WATCH_AT");
             at && !g_guest_watch_armed &&
             address == g_guest_eboot_base + std::strtoull(at, nullptr, 16)) {
@@ -439,6 +827,7 @@ static bool HandleGuestBreakpoint(EXCEPTION_POINTERS* pExp) noexcept {
             ArmGuestWatches(pExp->ContextRecord);
         }
         PatchGuestByte(address, it->original);
+        it->unpatched_ms = SteadyMilliseconds();
         pExp->ContextRecord->Rip = address;
         const bool first_hit = it->hits == 0;
         if (++it->hits < g_guest_breakpoint_rearm) {
@@ -451,9 +840,28 @@ static bool HandleGuestBreakpoint(EXCEPTION_POINTERS* pExp) noexcept {
             first_hit && (!snap || *snap != '0')) {
             WriteGuestMemorySnapshot(pExp->ContextRecord);
         }
+        if (plant_return) {
+            PlantReturnBreakpoint(plant_return);
+        }
         return true;
     }
     return false;
+}
+
+static void SweepGuestBreakpoints() {
+    for (;;) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(250));
+        std::scoped_lock lock{g_guest_breakpoint_mutex};
+        const u64 now = SteadyMilliseconds();
+        for (auto& bp : g_guest_breakpoints) {
+            if (*reinterpret_cast<volatile u8*>(bp.address) == 0xCC || now - bp.unpatched_ms < 250) {
+                continue;
+            }
+            PatchGuestByte(bp.address, 0xCC);
+            LOG_CRITICAL(Debug, "guest breakpoint {:#x} was lost after {} hits, re-armed ({} times)",
+                         bp.address, bp.hits, ++bp.lost);
+        }
+    }
 }
 
 void ArmGuestBreakpoints(u64 eboot_base) {
@@ -473,10 +881,14 @@ void ArmGuestBreakpoints(u64 eboot_base) {
             break;
         }
         const u64 address = eboot_base + offset;
-        g_guest_breakpoints.push_back({address, *reinterpret_cast<u8*>(address), 0});
+        g_guest_breakpoints.push_back({address, *reinterpret_cast<u8*>(address), 0, 0, 0});
         PatchGuestByte(address, 0xCC);
         LOG_CRITICAL(Debug, "guest breakpoint armed at eboot+{:#x} ({:#x})", offset, address);
         p = *end == ',' ? end + 1 : end;
+    }
+    const char* sweep = std::getenv("NHLPORT_BREAK_SWEEP");
+    if (!sweep || *sweep != '0') {
+        std::thread{SweepGuestBreakpoints}.detach();
     }
 }
 

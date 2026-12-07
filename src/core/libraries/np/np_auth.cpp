@@ -10,6 +10,7 @@
 #include "core/libraries/np/np_auth.h"
 #include "core/libraries/np/np_error.h"
 #include "core/libraries/np/port_account.h"
+#include "core/libraries/pad/pad.h"
 #include "core/libraries/system/userservice.h"
 
 namespace Libraries::Np::NpAuth {
@@ -139,6 +140,7 @@ s32 GetAuthorizationCode(s32 req_id, const OrbisNpAuthGetAuthorizationCodeParame
         *issuer_id = ORBIS_NP_AUTH_ISSUER_ID;
     }
     request.result = ORBIS_OK;
+    Libraries::Pad::AutopilotNoteSignInCode();
     LOG_INFO(Lib_NpAuth, "req_id = {:#x}, async = {}, scope = '{}', code = '{}', issuer_id = {:#x}",
              req_id, request.async, param->scope ? param->scope : "(null)", auth_code->code,
              ORBIS_NP_AUTH_ISSUER_ID);

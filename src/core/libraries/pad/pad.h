@@ -385,4 +385,14 @@ s64 GameFrontEndShownAtMs();
 /// Seconds the autopilot stays paused because the real controller was used (0 = not paused).
 /// Any real button, stick or trigger input pauses it for 30 s, so picking up the pad takes over.
 int AutopilotYieldSecondsLeft();
+/// Called each time the game is handed a sign-in code (NHLPORT_AUTOPILOT_SCRIPT "signin:<n>").
+void AutopilotNoteSignInCode();
+/// Called by the guest breakpoint on the pause-state handler (NHLPORT_AUTOPILOT_PAUSE_BREAK) when a
+/// pause starts or ends; with NHLPORT_AUTOPILOT_INTERMISSION=1 the autopilot then presses Down, Cross.
+void AutopilotNoteIntermission(bool open);
+/// Select Players screen loading (job three-on-three:team:lines:get), a side readied (job lines:ready-flag:set),
+/// and the end-of-game pause; see pad.cpp.
+void AutopilotNoteSelectPlayers();
+void AutopilotNoteSideReadied();
+void AutopilotNoteEndOfGame();
 } // namespace Libraries::Pad

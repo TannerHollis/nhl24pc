@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Copyright 2024-2026 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include "common/diag_log.h"
 #include "common/elf_info.h"
 #include "common/logging/log.h"
 #include "common/singleton.h"
@@ -18,6 +19,10 @@
 #include <array>
 #include <atomic>
 #include <optional>
+#include <string>
+#include <string_view>
+#include <utility>
+#include <vector>
 
 namespace Libraries::Pad {
 
@@ -463,12 +468,248 @@ static void AutopilotNoteRealInput(const Input::State& s) {
     }
 }
 
+// nhlport: with NHLPORT_AUTOPILOT_INTERMISSION=1 the autopilot readies its side on the Threes
+// intermission Select Players screen, and only there. The action map (ui_a): Down = go_to_advance
+// (focus moves from the line tiles to the ADVANCE button), Cross = lines_advance (on the ADVANCE button
+// it readies the side; on a tile it would open the player list, hence Down first).
+// Signals from guest breakpoints (signals.cpp): a pause open/close (the pause-state handler), the job
+// "three-on-three:team:lines:get" (the Select Players screen loads its sides, only counted while a pause
+// is open), the job "...lines:ready-flag:set" (a side was readied; one issued after our first Cross
+// ends the presses), and the end-of-game pause (code 0x400). Inside a pause with no Select Players
+// signal nothing is pressed. After the end-of-game pause: Cross (FINISH GAME is the default item), then
+// Up and Cross to answer the YES/NO quit prompt it opens (NO is the default); never a Circle.
+static const bool autopilot_intermission_enabled = [] {
+    const char* v = std::getenv("NHLPORT_AUTOPILOT_INTERMISSION");
+    return v && *v == '1';
+}();
+static constexpr s64 autopilot_intermission_max_ms = 150'000;
+static constexpr s64 autopilot_select_delay_ms = 3000;
+static std::atomic<s64> autopilot_pause_since_ms{0};
+static std::atomic<s64> autopilot_select_since_ms{0};
+static std::atomic<s64> autopilot_first_cross_ms{0};
+static std::atomic<bool> autopilot_side_readied{false};
+static std::atomic<s64> autopilot_end_of_game_ms{0};
+
+void AutopilotNoteIntermission(bool open) {
+    autopilot_pause_since_ms.store(open ? AutopilotNowMs() : 0, std::memory_order_relaxed);
+    autopilot_select_since_ms.store(0, std::memory_order_relaxed);
+    autopilot_first_cross_ms.store(0, std::memory_order_relaxed);
+    autopilot_side_readied.store(false, std::memory_order_relaxed);
+    LOG_WARNING(Lib_Pad, "[autopilot] pause {}", open ? "opened" : "closed");
+}
+
+void AutopilotNoteSelectPlayers() {
+    if (autopilot_pause_since_ms.load(std::memory_order_relaxed) != 0 &&
+        autopilot_select_since_ms.load(std::memory_order_relaxed) == 0) {
+        autopilot_select_since_ms.store(AutopilotNowMs(), std::memory_order_relaxed);
+        LOG_WARNING(Lib_Pad, "[autopilot] Select Players screen loading inside a pause");
+    }
+}
+
+void AutopilotNoteSideReadied() {
+    const s64 first = autopilot_first_cross_ms.load(std::memory_order_relaxed);
+    if (first != 0 && AutopilotNowMs() > first) {
+        autopilot_side_readied.store(true, std::memory_order_relaxed);
+        LOG_WARNING(Lib_Pad, "[autopilot] side readied after our Cross; presses stop");
+    }
+}
+
+void AutopilotNoteEndOfGame() {
+    autopilot_end_of_game_ms.store(AutopilotNowMs(), std::memory_order_relaxed);
+    LOG_WARNING(Lib_Pad, "[autopilot] end-of-game pause");
+}
+
+static bool AutopilotPauseWindow() {
+    const s64 since = autopilot_pause_since_ms.load(std::memory_order_relaxed);
+    return autopilot_intermission_enabled && since != 0 &&
+           AutopilotNowMs() - since < autopilot_intermission_max_ms;
+}
+
+static bool AutopilotEndOfGameWindow() {
+    return autopilot_intermission_enabled &&
+           autopilot_end_of_game_ms.load(std::memory_order_relaxed) != 0;
+}
+
+// Buttons for the pause / end-of-game windows (nullopt: not in one, the normal autopilot runs).
+static std::optional<OrbisPadButtonDataOffset> AutopilotWindowButtons() {
+    using Button = OrbisPadButtonDataOffset;
+    const s64 now = AutopilotNowMs();
+    if (AutopilotEndOfGameWindow()) {
+        const s64 t = now - autopilot_end_of_game_ms.load(std::memory_order_relaxed);
+        if ((t >= 8000 && t < 8120) || (t >= 18000 && t < 18120)) {
+            return Button::Cross;
+        }
+        return t >= 16000 && t < 16120 ? Button::Up : Button::None;
+    }
+    if (!AutopilotPauseWindow()) {
+        return std::nullopt;
+    }
+    const s64 select = autopilot_select_since_ms.load(std::memory_order_relaxed);
+    if (select == 0 || autopilot_side_readied.load(std::memory_order_relaxed)) {
+        return Button::None;
+    }
+    const s64 t = now - select - autopilot_select_delay_ms;
+    if (t < 0) {
+        return Button::None;
+    }
+    if (t % 3000 < 120) {
+        return Button::Down;
+    }
+    if (t % 3000 >= 1500 && t % 3000 < 1620) {
+        s64 expected = 0;
+        autopilot_first_cross_ms.compare_exchange_strong(expected, now);
+        return Button::Cross;
+    }
+    return Button::None;
+}
+
 // What the autopilot adds to the pad this read. Sticks are only set in a match.
 struct AutopilotOutput {
     OrbisPadButtonDataOffset buttons = OrbisPadButtonDataOffset::None;
     bool sticks = false;
     u8 lx = 128, ly = 128, rx = 128, ry = 128;
 };
+
+// nhlport: NHLPORT_AUTOPILOT_SCRIPT runs once in the menus before the plain Cross tapping, so one
+// copy can take its own route through the menus (two copies on one PC cannot share keyboard
+// focus). Comma-separated steps, run in order:
+//   tap:<ms>      tap Cross on the autopilot period for <ms>
+//   signin:<n>    tap Cross until the game has asked for its sign-in code <n> times (the second
+//                 request is the Blaze login, a few seconds before the main menu)
+//   idle:<ms>     press nothing for <ms>
+//   <button>      press it once (120 ms), then nothing for NHLPORT_AUTOPILOT_SCRIPT_GAP ms
+//                 (default 1500); buttons: cross circle square triangle up down left right
+//                 l1 r1 l2 r2 options; "<button>*<n>" repeats it n times
+// Example (main menu -> NHL Threes Online): "signin:2,idle:9000,r1,down*4,cross"
+struct AutopilotScriptStep {
+    enum class Kind { Press, Tap, Idle, SignIn } kind = Kind::Idle;
+    OrbisPadButtonDataOffset button = OrbisPadButtonDataOffset::None;
+    s64 value = 0;
+};
+
+static std::atomic<int> autopilot_sign_in_codes{0};
+
+void AutopilotNoteSignInCode() {
+    const int n = autopilot_sign_in_codes.fetch_add(1, std::memory_order_relaxed) + 1;
+    LOG_WARNING(Lib_Pad, "[autopilot] sign-in code request {}", n);
+}
+
+static std::vector<AutopilotScriptStep> ParseAutopilotScript() {
+    using Kind = AutopilotScriptStep::Kind;
+    std::vector<AutopilotScriptStep> steps;
+    const char* v = std::getenv("NHLPORT_AUTOPILOT_SCRIPT");
+    if (!v || !*v) {
+        return steps;
+    }
+    static constexpr std::pair<std::string_view, OrbisPadButtonDataOffset> names[] = {
+        {"cross", OrbisPadButtonDataOffset::Cross},       {"circle", OrbisPadButtonDataOffset::Circle},
+        {"square", OrbisPadButtonDataOffset::Square},     {"triangle", OrbisPadButtonDataOffset::Triangle},
+        {"up", OrbisPadButtonDataOffset::Up},             {"down", OrbisPadButtonDataOffset::Down},
+        {"left", OrbisPadButtonDataOffset::Left},         {"right", OrbisPadButtonDataOffset::Right},
+        {"l1", OrbisPadButtonDataOffset::L1},             {"r1", OrbisPadButtonDataOffset::R1},
+        {"l2", OrbisPadButtonDataOffset::L2},             {"r2", OrbisPadButtonDataOffset::R2},
+        {"options", OrbisPadButtonDataOffset::Options},
+    };
+    std::string_view rest{v};
+    while (!rest.empty()) {
+        const size_t comma = rest.find(',');
+        std::string_view item = rest.substr(0, comma);
+        rest = comma == std::string_view::npos ? std::string_view{} : rest.substr(comma + 1);
+        while (!item.empty() && item.front() == ' ') {
+            item.remove_prefix(1);
+        }
+        while (!item.empty() && item.back() == ' ') {
+            item.remove_suffix(1);
+        }
+        if (item.empty()) {
+            continue;
+        }
+        if (const size_t colon = item.find(':'); colon != std::string_view::npos) {
+            const std::string_view kind = item.substr(0, colon);
+            const s64 n = std::atoll(std::string(item.substr(colon + 1)).c_str());
+            if (n > 0 && (kind == "tap" || kind == "idle" || kind == "signin")) {
+                steps.push_back({kind == "tap"    ? Kind::Tap
+                                 : kind == "idle" ? Kind::Idle
+                                                  : Kind::SignIn,
+                                 OrbisPadButtonDataOffset::None, n});
+            } else {
+                LOG_ERROR(Lib_Pad, "[autopilot] script: bad step '{}' ignored", item);
+            }
+            continue;
+        }
+        int repeat = 1;
+        if (const size_t star = item.find('*'); star != std::string_view::npos) {
+            repeat = std::clamp(std::atoi(std::string(item.substr(star + 1)).c_str()), 1, 50);
+            item = item.substr(0, star);
+        }
+        const auto it = std::find_if(std::begin(names), std::end(names),
+                                     [&](const auto& n) { return n.first == item; });
+        if (it == std::end(names)) {
+            LOG_ERROR(Lib_Pad, "[autopilot] script: unknown button '{}' ignored", item);
+            continue;
+        }
+        for (int i = 0; i < repeat; ++i) {
+            steps.push_back({Kind::Press, it->second, 0});
+        }
+    }
+    LOG_WARNING(Lib_Pad, "[autopilot] script of {} step(s): {}", steps.size(), v);
+    return steps;
+}
+
+static const std::vector<AutopilotScriptStep> autopilot_script = ParseAutopilotScript();
+
+// What the script presses at <ms> after the autopilot started; nullopt once it is over.
+static std::optional<OrbisPadButtonDataOffset> AutopilotScriptButtons(s64 ms, s64 period_ms) {
+    using Kind = AutopilotScriptStep::Kind;
+    static const s64 gap_ms = [] {
+        const char* g = std::getenv("NHLPORT_AUTOPILOT_SCRIPT_GAP");
+        return g && *g ? std::max<s64>(std::atoll(g), 200) : s64{1500};
+    }();
+    static size_t index = 0;
+    static s64 step_start = -1;
+    while (index < autopilot_script.size()) {
+        const auto& step = autopilot_script[index];
+        if (step_start < 0) {
+            step_start = ms;
+            LOG_WARNING(Lib_Pad, "[autopilot] script step {}/{} at {} ms", index + 1,
+                        autopilot_script.size(), ms);
+        }
+        const s64 t = ms - step_start;
+        bool done = false;
+        switch (step.kind) {
+        case Kind::Press:
+            done = t >= 120 + gap_ms;
+            break;
+        case Kind::Tap:
+        case Kind::Idle:
+            done = t >= step.value;
+            break;
+        case Kind::SignIn:
+            done = autopilot_sign_in_codes.load(std::memory_order_relaxed) >= step.value;
+            break;
+        }
+        if (done) {
+            ++index;
+            step_start = -1;
+            continue;
+        }
+        switch (step.kind) {
+        case Kind::Press:
+            return t < 120 ? step.button : OrbisPadButtonDataOffset::None;
+        case Kind::Tap:
+        case Kind::SignIn:
+            return t % period_ms < 120 ? OrbisPadButtonDataOffset::Cross
+                                       : OrbisPadButtonDataOffset::None;
+        case Kind::Idle:
+            return OrbisPadButtonDataOffset::None;
+        }
+    }
+    if (!autopilot_script.empty() && step_start != -2) {
+        LOG_WARNING(Lib_Pad, "[autopilot] script done at {} ms; plain tapping from here", ms);
+        step_start = -2;
+    }
+    return std::nullopt;
+}
 
 // In a match (60 Hz) it plays a simple 6 s cycle instead of tapping on the period:
 //   0.0-4.6 s  skate: left stick forward (up the screen, 3 cycles in 4; down in the 4th) with a
@@ -489,11 +730,13 @@ static AutopilotOutput AutopilotProduce() {
         static int last_state = -1;
         const int state = !AutopilotEnabled()               ? 0
                           : AutopilotYieldSecondsLeft() > 0 ? 1
+                          : AutopilotPauseWindow() || AutopilotEndOfGameWindow() ? 4
                           : AutopilotInMatch()              ? 2
                                                             : 3;
         if (state != last_state) {
             static constexpr const char* names[] = {"off", "paused by real controller input",
-                                                    "match mode", "menu mode"};
+                                                    "match mode", "menu mode",
+                                                    "pause window"};
             LOG_WARNING(Lib_Pad, "[autopilot] now {} (flip rate {})", names[state],
                         autopilot_flip_rate.load(std::memory_order_relaxed));
             last_state = state;
@@ -520,7 +763,15 @@ static AutopilotOutput AutopilotProduce() {
     if (ms < 0) {
         return out;
     }
+    if (const auto window = AutopilotWindowButtons()) {
+        out.buttons = *window;
+        return out;
+    }
     if (!in_match) {
+        if (const auto scripted = AutopilotScriptButtons(ms, period_ms)) {
+            out.buttons = *scripted;
+            return out;
+        }
         if (ms % period_ms < 120) {
             out.buttons = OrbisPadButtonDataOffset::Cross;
         }
@@ -584,6 +835,17 @@ int ProcessStates(OrbisPadData* pData, const Input::State* states, s32 num) {
         pData[i].buttons = states[i].buttonsState;
         AutopilotNoteRealInput(states[i]);
         const AutopilotOutput autopilot = AutopilotProduce();
+        {
+            // nhlport diagnostic: one diag-log line per change of the autopilot's button press
+            // (press and release), with the mode it was in, to match presses against screenshots.
+            static u32 last_autopilot_buttons = 0;
+            const u32 now_buttons = static_cast<u32>(autopilot.buttons);
+            if (now_buttons != last_autopilot_buttons) {
+                Diag::Eventf("autopilot", "buttons {:#x} -> {:#x} ({} mode)", last_autopilot_buttons,
+                             now_buttons, AutopilotInMatch() ? "match" : "menu");
+                last_autopilot_buttons = now_buttons;
+            }
+        }
         pData[i].buttons |= autopilot.buttons;
         pData[i].leftStick.x = states[i].axes[static_cast<int>(Input::Axis::LeftX)];
         pData[i].leftStick.y = states[i].axes[static_cast<int>(Input::Axis::LeftY)];
