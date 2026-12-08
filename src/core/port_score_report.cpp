@@ -13,6 +13,7 @@
 #include <nlohmann/json.hpp>
 
 #include "common/logging/log.h"
+#include "core/libraries/net/net_trace.h"
 #include "core/libraries/np/np_handler.h"
 #include "core/libraries/system/userservice.h"
 #include "core/port_score_report.h"
@@ -39,7 +40,7 @@ constexpr u64 EbootSpan = 0x10000000;
 constexpr s32 MaxUserRows = 64;
 constexpr u64 ViewSpan = 0xa000;
 constexpr auto RepeatWindow = std::chrono::seconds(120);
-constexpr const char* DefaultUrl = "http://127.0.0.1:10080/standin/match-result";
+constexpr const char* DefaultPath = "/standin/match-result";
 
 std::atomic<u64> g_module{0};
 
@@ -82,7 +83,10 @@ void Post(nlohmann::json body) {
     body["psn_id"] = account_id;
 
     const char* env = std::getenv("NHLPORT_REPORT_URL");
-    const std::string url = env && *env ? env : DefaultUrl;
+    const std::string url = env && *env
+                                ? std::string{env}
+                                : fmt::format("http://{}:{}{}", Libraries::Net::Trace::ServerHost(),
+                                              Libraries::Net::Trace::WebSinkPort, DefaultPath);
     const auto path_start = url.find('/', sizeof("http://") - 1);
     if (!url.starts_with("http://") || path_start == std::string::npos) {
         Skip(fmt::format("NHLPORT_REPORT_URL must be http://host:port/path, got '{}'", url));

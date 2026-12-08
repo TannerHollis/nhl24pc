@@ -36,6 +36,7 @@
 #include "core/libraries/net/net_trace.h"
 #include "core/libraries/np/port_account.h"
 #include "core/libraries/pad/pad.h"
+#include "core/net/p2p_link_view.h"
 #include "core/user_settings.h"
 
 namespace PortAccount {
@@ -360,12 +361,14 @@ void LoadLocked() {
                       ConfigPath().string(), e.what());
         }
     }
+    // The account service runs inside the stand-in, so NHLPORT_SERVER moves it too.
     if (const char* env = std::getenv("NHLPORT_ACCOUNT_SERVER"); env && *env) {
         g.server = env;
+    } else if (Libraries::Net::Trace::ServerAddress() != 0) {
+        g.server = Libraries::Net::Trace::ServerHost();
     }
-    // Trace mode talks to the stand-in on this PC, so that is the natural first address.
     if (g.server.empty() && Libraries::Net::Trace::Enabled()) {
-        g.server = "127.0.0.1";
+        g.server = Libraries::Net::Trace::ServerHost();
     }
     g.hold = Libraries::Net::Trace::Enabled() && !autopilot && !g.play_without_account;
     if (g.hold) {
@@ -680,6 +683,31 @@ void RestartGame() {
 #endif
 }
 
+// One server setting: the game's own traffic goes to the machine the account service is on.
+void FollowAccountServer() {
+    std::string host;
+    u16 port = 0;
+    {
+        std::scoped_lock lock{g.m};
+        if (!SplitAddress(g.server, host, port)) {
+            return;
+        }
+    }
+    addrinfo hints{};
+    hints.ai_family = AF_INET;
+    addrinfo* found = nullptr;
+    if (getaddrinfo(host.c_str(), nullptr, &hints, &found) != 0 || found == nullptr) {
+        LOG_WARNING(Lib_NpManager, "account: cannot resolve {}; game traffic stays on this PC",
+                    host);
+        return;
+    }
+    const u32 address = reinterpret_cast<const sockaddr_in*>(found->ai_addr)->sin_addr.s_addr;
+    freeaddrinfo(found);
+    Libraries::Net::Trace::SetServerAddress(address);
+    LOG_INFO(Lib_NpManager, "account: game traffic goes to {}",
+             Libraries::Net::Trace::ServerHost());
+}
+
 bool ApplyBundle(const json& b, bool remember) {
     Session s;
     s.username = JsonString(b, "username");
@@ -705,6 +733,7 @@ bool ApplyBundle(const json& b, bool remember) {
         g.message_is_error = false;
         RememberLocked(remember);
     }
+    FollowAccountServer();
     ReleaseHold("signed in");
     return true;
 }
@@ -786,6 +815,87 @@ void UpkeepLoop() {
     }
 }
 
+// ---- Ping table ----------------------------------------------------------------------------
+
+struct PingTableState {
+    std::mutex m;
+    std::chrono::steady_clock::time_point wanted_until{};
+    std::optional<std::vector<ServerPing>> table;
+    bool unsupported_logged = false;
+};
+PingTableState g_ping;
+
+std::optional<std::vector<ServerPing>> ParsePingTable(const json& body) {
+    if (!body.contains("players") || !body["players"].is_array()) {
+        return std::nullopt;
+    }
+    std::vector<ServerPing> players;
+    for (const auto& p : body["players"]) {
+        if (!p.is_object()) {
+            continue;
+        }
+        ServerPing row;
+        row.name = p.value("name", std::string{});
+        if (p.contains("ms") && p["ms"].is_number()) {
+            row.ms = static_cast<u32>(std::max(0.0, p["ms"].get<double>()));
+        }
+        row.you = p.value("you", false);
+        players.push_back(std::move(row));
+    }
+    return players;
+}
+
+// Asks the account server for the round trips of everyone in this player's current game, every
+// 2 s while the overlay wants them. Servers without the endpoint are asked again after a minute.
+void PingTableLoop() {
+    using namespace std::chrono_literals;
+    for (;;) {
+        std::this_thread::sleep_for(2s);
+        {
+            std::scoped_lock lock{g_ping.m};
+            if (std::chrono::steady_clock::now() >= g_ping.wanted_until) {
+                g_ping.table.reset();
+                continue;
+            }
+        }
+        std::string token;
+        {
+            std::scoped_lock lock{g.m};
+            if (g.session) {
+                token = g.session->session_token;
+            }
+        }
+        if (token.empty()) {
+            std::scoped_lock lock{g_ping.m};
+            g_ping.table.reset();
+            continue;
+        }
+        const Reply r = Post("ping-table", {{"session_token", token}});
+        std::optional<std::vector<ServerPing>> table;
+        bool unsupported = false;
+        if (r.reached && r.status == 200) {
+            table = ParsePingTable(r.body);
+        } else if (r.reached && r.status == 404) {
+            unsupported = true;
+        }
+        bool log_unsupported = false;
+        {
+            std::scoped_lock lock{g_ping.m};
+            g_ping.table = std::move(table);
+            if (unsupported && !g_ping.unsupported_logged) {
+                g_ping.unsupported_logged = log_unsupported = true;
+            }
+        }
+        if (log_unsupported) {
+            LOG_INFO(Lib_NpManager, "account: the server has no ping table; the ping web shows "
+                                    "only direct (P2P) links");
+        }
+        if (unsupported) {
+            std::this_thread::sleep_for(60s);
+        }
+    }
+}
+
 } // namespace
 
 // ---- Public API ----------------------------------------------------------------------------
@@ -827,6 +937,17 @@ void Start() {
         }
         RunBusy([t = *token] { DoRefresh(t, true, true); });
     });
+}
+
+std::optional<std::vector<ServerPing>> ServerPingTable() {
+    static std::once_flag once;
+    std::call_once(once, [] {
+        Start();
+        std::thread(PingTableLoop).detach();
+    });
+    std::scoped_lock lock{g_ping.m};
+    g_ping.wanted_until = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    return g_ping.table;
 }
 
 std::optional<GameIdentity> Current() {
@@ -957,6 +1078,7 @@ void NoteUserNameGiven(const std::string& name) {
         LOG_INFO(Lib_NpManager, "account: game reads its user name: '{}' (was '{}')", name,
                  g.user_name_given);
         g.user_name_given = name;
+        Core::Net::P2P::SetLocalLinkName(name);
     }
 }
 
@@ -1067,7 +1189,8 @@ void DrawWindow(bool* open) {
         Separator();
     }
 
-    // Server address ("online server address" setting).
+    // Server address ("online server address" setting): sign-in and, once signed in, all game
+    // traffic (FollowAccountServer).
     SeparatorText("Server");
     BeginDisabled(busy || s.session.has_value());
     SetNextItemWidth(-120.0f);

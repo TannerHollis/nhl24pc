@@ -390,9 +390,11 @@ bool NetUtilInternal::RetrieveIp() {
 
 int NetUtilInternal::ResolveHostname(const char* hostname, Libraries::Net::OrbisNetInAddr* addr) {
     if (Libraries::Net::Trace::Enabled() && hostname != nullptr && addr != nullptr) {
-        Libraries::Net::Trace::NoteOnce(
-            std::string{"lookup   "} + hostname + "  -> answered 127.0.0.1 (util)");
-        addr->inaddr_addr = htonl(INADDR_LOOPBACK);
+        Libraries::Net::Trace::NoteOnce(std::string{"lookup   "} + hostname + "  -> answered " +
+                                        Libraries::Net::Trace::ServerHost() + " (util)");
+        addr->inaddr_addr = Libraries::Net::Trace::ServerAddress() != 0
+                                ? Libraries::Net::Trace::ServerAddress()
+                                : htonl(INADDR_LOOPBACK);
         return ORBIS_OK;
     }
     const addrinfo hints = {

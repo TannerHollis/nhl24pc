@@ -5,6 +5,7 @@
 
 #include <SDL3/SDL_audio.h>
 #include <SDL3/SDL_events.h>
+#include <fmt/format.h>
 #include <imgui.h>
 
 #include "SDL3/SDL_log.h"
@@ -14,7 +15,10 @@
 #include "core/emulator_settings.h"
 #include "core/emulator_state.h"
 #include "core/libraries/audio/audioout_backend.h"
+#include "core/libraries/net/net_log.h"
+#include "core/libraries/net/net_p2p.h"
 #include "core/libraries/np/port_account.h"
+#include "core/net/guest_net.h"
 #include "core/libraries/pad/pad.h"
 #include "imgui/imgui_std.h"
 #include "imgui_internal.h"
@@ -28,9 +32,13 @@
 #include "widget/module_list.h"
 #include "widget/shader_list.h"
 
+#include <algorithm>
 #include <array>
 #include <chrono>
+#include <cmath>
 #include <cstdlib>
+#include <map>
+#include <optional>
 #include "input/input_handler.h"
 #include "video_core/perf_counters.h"
 
@@ -725,6 +733,470 @@ void DrawAccountTab() {
     TextDisabled("Sign in, create an account or sign out there.");
 }
 
+// Matches through a game server: the account server's table of everyone's round trip to it.
+// Traffic between two players passes the server, so their line is the sum of both.
+std::optional<::Core::Net::P2P::LinkView> ViewThroughServer(
+    const std::vector<PortAccount::ServerPing>& players) {
+    const auto you = std::ranges::find_if(players, [](const auto& p) { return p.you; });
+    if (you == players.end()) {
+        return std::nullopt;
+    }
+    const auto sum = [](std::optional<u32> a, std::optional<u32> b) -> std::optional<u32> {
+        return a && b ? std::optional<u32>{*a + *b} : std::nullopt;
+    };
+    ::Core::Net::P2P::LinkView view;
+    view.self_id = 1;
+    view.self_name = you->name;
+    view.self_server_rtt_ms = you->ms;
+    std::vector<const PortAccount::ServerPing*> others;
+    for (const auto& p : players) {
+        if (!p.you) {
+            others.push_back(&p);
+        }
+    }
+    for (size_t i = 0; i < others.size(); ++i) {
+        ::Core::Net::P2P::LinkPeer peer;
+        peer.id = i + 2;
+        peer.name = others[i]->name;
+        peer.server_rtt_ms = others[i]->ms;
+        if (const auto ms = sum(you->ms, others[i]->ms)) {
+            peer.rtt_ms = static_cast<float>(*ms);
+        }
+        for (size_t j = 0; j < others.size(); ++j) {
+            if (const auto ms = sum(others[i]->ms, others[j]->ms); ms && j != i) {
+                peer.rtt_to.emplace_back(j + 2, *ms);
+            }
+        }
+        view.peers.push_back(std::move(peer));
+    }
+    return view;
+}
+
+// nhlport: network statistics overlay, from the per-socket counters in net_log.
+struct NetReadout {
+    using Clock = std::chrono::steady_clock;
+
+    struct Row {
+        Libraries::Net::OrbisNetId id = 0;
+        std::string kind;
+        std::string peer;
+        float sent_kbps = 0.0f;
+        float received_kbps = 0.0f;
+        float sent_pps = 0.0f;
+        float received_pps = 0.0f;
+        Clock::time_point last_active{};
+    };
+
+    // A socket stays listed this long after its last packet, so rows do not blink in and out.
+    static constexpr auto RowHold = std::chrono::seconds(30);
+    static constexpr size_t MaxRows = 6;
+
+    Clock::time_point last_refresh{};
+    Libraries::Net::TrafficCounts last_totals{};
+    std::map<Libraries::Net::OrbisNetId, Libraries::Net::TrafficCounts> last_by_socket;
+    Libraries::Net::TrafficCounts totals{};
+    std::optional<::Core::Net::P2P::LinkView> links;
+    bool links_through_server = false;
+    float sent_kbps = 0.0f;
+    float received_kbps = 0.0f;
+    float sent_pps = 0.0f;
+    float received_pps = 0.0f;
+    std::vector<Row> rows;
+
+    // "TCP"/"UDP" (with " P2P"), or "" once the socket is closed.
+    static std::string KindOf(Libraries::Net::OrbisNetId id) {
+        ::Core::Net::SocketInfo info{};
+        if (::Core::Net::SocketGetInfo(id, &info).error != ::Core::Net::Host::Error::Ok) {
+            return {};
+        }
+        std::string kind = info.type == Libraries::Net::ORBIS_NET_SOCK_STREAM ? "TCP"
+                           : info.type == Libraries::Net::ORBIS_NET_SOCK_DGRAM
+                               ? "UDP"
+                               : std::string{Libraries::Net::SocketTypeName(info.type)};
+        if (info.p2p) {
+            kind += " P2P";
+        }
+        return kind;
+    }
+
+    // What the socket talks to: the name the game gave it, else its connected address.
+    static std::string PeerOf(Libraries::Net::OrbisNetId id) {
+        ::Core::Net::SocketAttributes attributes{};
+        if (::Core::Net::SocketGetAttributes(id, &attributes).error ==
+                ::Core::Net::Host::Error::Ok &&
+            attributes.name[0] != '\0') {
+            return std::string{attributes.name.data(),
+                               strnlen(attributes.name.data(), attributes.name.size())};
+        }
+        sockaddr_storage address{};
+        socklen_t length = sizeof(address);
+        if (::Core::Net::SocketGetPeerName(id, reinterpret_cast<sockaddr*>(&address), &length)
+                    .error != ::Core::Net::Host::Error::Ok ||
+            address.ss_family != AF_INET) {
+            return {};
+        }
+        const auto* in = reinterpret_cast<const sockaddr_in*>(&address);
+        const auto* ip = reinterpret_cast<const u8*>(&in->sin_addr);
+        const auto* port = reinterpret_cast<const u8*>(&in->sin_port);
+        return fmt::format("{}.{}.{}.{}:{}", ip[0], ip[1], ip[2], ip[3], port[0] << 8 | port[1]);
+    }
+
+    void Update() {
+        const auto now = Clock::now();
+        const float since = std::chrono::duration<float>(now - last_refresh).count();
+        if (since < 1.0f) {
+            return;
+        }
+        const bool first = last_refresh == Clock::time_point{};
+        last_refresh = now;
+        totals = Libraries::Net::TrafficTotals();
+        // Direct links when players are connected to each other, otherwise via the game server.
+        links = Libraries::Net::GetP2PLinks();
+        links_through_server = false;
+        if (EmulatorSettings.IsShowPingWeb() && (!links || links->peers.empty())) {
+            if (const auto table = PortAccount::ServerPingTable()) {
+                if (auto view = ViewThroughServer(*table)) {
+                    links = std::move(view);
+                    links_through_server = true;
+                }
+            }
+        }
+        const auto per_second = [since](u64 now_value, u64 before) {
+            return now_value >= before ? float(now_value - before) / since : 0.0f;
+        };
+        if (!first) {
+            sent_kbps = per_second(totals.sent_bytes, last_totals.sent_bytes) * 8.0f / 1000.0f;
+            received_kbps =
+                per_second(totals.received_bytes, last_totals.received_bytes) * 8.0f / 1000.0f;
+            sent_pps = per_second(totals.sent_calls, last_totals.sent_calls);
+            received_pps = per_second(totals.received_calls, last_totals.received_calls);
+        }
+        last_totals = totals;
+
+        std::map<Libraries::Net::OrbisNetId, Libraries::Net::TrafficCounts> by_socket;
+        for (const auto& s : Libraries::Net::TrafficBySocket()) {
+            by_socket[s.id] = s.counts;
+            const auto before = last_by_socket.find(s.id);
+            const auto& b = before != last_by_socket.end() ? before->second : s.counts;
+            const float sent_pps = per_second(s.counts.sent_calls, b.sent_calls);
+            const float received_pps = per_second(s.counts.received_calls, b.received_calls);
+            auto it = std::ranges::find(rows, s.id, &Row::id);
+            if (it == rows.end()) {
+                if (sent_pps <= 0.0f && received_pps <= 0.0f) {
+                    continue;
+                }
+                rows.push_back(Row{.id = s.id});
+                it = std::prev(rows.end());
+            }
+            it->sent_kbps = per_second(s.counts.sent_bytes, b.sent_bytes) * 8.0f / 1000.0f;
+            it->received_kbps =
+                per_second(s.counts.received_bytes, b.received_bytes) * 8.0f / 1000.0f;
+            it->sent_pps = sent_pps;
+            it->received_pps = received_pps;
+            if (sent_pps > 0.0f || received_pps > 0.0f) {
+                it->last_active = now;
+                it->kind = KindOf(s.id);
+                it->peer = !s.peers.empty() ? s.peers.front().substr(2) : PeerOf(s.id);
+            }
+        }
+        last_by_socket = std::move(by_socket);
+        std::erase_if(rows, [&](const Row& row) {
+            return now - row.last_active > RowHold || KindOf(row.id).empty();
+        });
+        // Keep the busiest when there are too many; list in socket order so rows stay in place.
+        if (rows.size() > MaxRows) {
+            std::ranges::sort(
+                rows, [](const Row& a, const Row& b) { return a.last_active > b.last_active; });
+            rows.resize(MaxRows);
+        }
+        std::ranges::sort(rows, {}, &Row::id);
+    }
+};
+NetReadout net_readout;
+
+// NHLPORT_NET_OVERLAY=1 shows it without touching the saved setting (used by the unattended tests).
+const bool net_overlay_from_env = [] {
+    const char* v = std::getenv("NHLPORT_NET_OVERLAY");
+    return v && *v == '1';
+}();
+
+// Players on a ring (this player at the top), the game server in the middle. Lines between
+// players show their round trip; spokes show each player's round trip to the server.
+void DrawPingWeb(const ::Core::Net::P2P::LinkView& view, bool through_server) {
+    struct Node {
+        u64 id;
+        std::string label;
+        std::optional<u32> server_ms;
+    };
+    std::vector<Node> nodes{{view.self_id,
+                             view.self_name.empty() ? "You" : "You (" + view.self_name + ")",
+                             view.self_server_rtt_ms}};
+    for (const auto& peer : view.peers) {
+        nodes.push_back({peer.id, peer.name.empty() ? "Player" : peer.name, peer.server_rtt_ms});
+    }
+    if (nodes.size() < 2) {
+        TextDisabled("Ping web: waiting for other players.");
+        return;
+    }
+
+    // Round trip between two players: the mean of what either side reports.
+    const auto rtt_between = [&](size_t a, size_t b) -> std::optional<float> {
+        float sum = 0.0f;
+        int count = 0;
+        const auto add_from = [&](const ::Core::Net::P2P::LinkPeer& reporter, u64 other) {
+            for (const auto& [id, ms] : reporter.rtt_to) {
+                if (id == other) {
+                    sum += float(ms);
+                    ++count;
+                }
+            }
+        };
+        for (size_t side = 0; side < 2; ++side) {
+            const size_t from = side == 0 ? a : b;
+            const size_t to = side == 0 ? b : a;
+            if (from == 0) {
+                if (const auto& rtt = view.peers[to - 1].rtt_ms) {
+                    sum += *rtt;
+                    ++count;
+                }
+            } else {
+                add_from(view.peers[from - 1], nodes[to].id);
+            }
+        }
+        return count ? std::optional<float>{sum / float(count)} : std::nullopt;
+    };
+
+    const float warn = float(::Core::Net::P2P::SlowLinkThresholdMs());
+    const auto color_for = [warn](std::optional<float> ms) {
+        if (!ms) {
+            return IM_COL32(130, 130, 130, 220);
+        }
+        if (*ms < warn * 0.5f) {
+            return IM_COL32(110, 195, 135, 255);
+        }
+        return *ms < warn ? IM_COL32(225, 185, 95, 255) : IM_COL32(230, 100, 90, 255);
+    };
+    const auto ms_text = [](std::optional<float> ms) {
+        return ms ? fmt::format("{:.0f}", *ms) : std::string{"-"};
+    };
+    const auto short_name = [](const std::string& name) {
+        constexpr size_t MaxName = 12;
+        return name.size() <= MaxName ? name : name.substr(0, MaxName - 2) + "..";
+    };
+    std::vector<std::optional<float>> server_ms(nodes.size());
+    for (size_t i = 0; i < nodes.size(); ++i) {
+        if (nodes[i].server_ms) {
+            server_ms[i] = float(*nodes[i].server_ms);
+        }
+    }
+    // Through the server a player-to-player figure is just the sum of two spokes, so the web
+    // draws the spokes and lists the sums underneath. Direct play draws the player links.
+    const bool draw_server = through_server || std::ranges::any_of(server_ms, [](const auto& ms) {
+                                 return ms.has_value();
+                             });
+    // Others' numbers only while the web stays readable; this player's always.
+    const bool label_all = nodes.size() <= 4;
+
+    ImDrawList* draw = GetWindowDrawList();
+    const float text_h = GetTextLineHeight();
+    const bool pair = nodes.size() == 2;
+    constexpr float Width = 220.0f;
+    const float height = pair ? text_h * 3.0f + 14.0f : 190.0f;
+    const ImVec2 origin = GetCursorScreenPos();
+    Dummy(ImVec2(Width, height));
+    std::vector<ImVec2> at(nodes.size());
+    ImVec2 center;
+    if (pair) {
+        // One row: you on the left, the other player on the right, the server between.
+        const float y = origin.y + text_h + 8.0f;
+        center = ImVec2(origin.x + Width * 0.5f, y);
+        at[0] = ImVec2(origin.x + 24.0f, y);
+        at[1] = ImVec2(origin.x + Width - 24.0f, y);
+    } else {
+        center = ImVec2(origin.x + Width * 0.5f, origin.y + height * 0.5f);
+        const float radius = height * 0.5f - text_h - 8.0f;
+        for (size_t i = 0; i < nodes.size(); ++i) {
+            const float angle = -IM_PI * 0.5f + 2.0f * IM_PI * float(i) / float(nodes.size());
+            at[i] =
+                ImVec2(center.x + radius * std::cos(angle), center.y + radius * std::sin(angle));
+        }
+    }
+    const auto text_at = [&](ImVec2 p, const std::string& text, ImU32 color) {
+        const ImVec2 size = CalcTextSize(text.c_str());
+        draw->AddText(ImVec2(std::round(p.x - size.x * 0.5f), std::round(p.y - size.y * 0.5f)),
+                      color, text.c_str());
+    };
+    // A number beside the middle of a line, never on it: above for the row, outward on the ring.
+    const auto number_on = [&](ImVec2 p, ImVec2 q, std::optional<float> ms) {
+        const ImVec2 mid((p.x + q.x) * 0.5f, (p.y + q.y) * 0.5f);
+        const float dx = q.x - p.x, dy = q.y - p.y;
+        const float length = std::sqrt(dx * dx + dy * dy);
+        if (length < 1.0f) {
+            return;
+        }
+        ImVec2 normal(-dy / length, dx / length);
+        const ImVec2 away = pair ? ImVec2(0.0f, -1.0f) : ImVec2(mid.x - center.x, mid.y - center.y);
+        if (normal.x * away.x + normal.y * away.y < 0.0f) {
+            normal = ImVec2(-normal.x, -normal.y);
+        }
+        const float gap = text_h * 0.5f + 3.0f;
+        text_at(ImVec2(mid.x + normal.x * gap, mid.y + normal.y * gap), ms_text(ms), color_for(ms));
+    };
+
+    if (draw_server) {
+        for (size_t i = 0; i < nodes.size(); ++i) {
+            draw->AddLine(at[i], center, color_for(server_ms[i]), i == 0 ? 2.0f : 1.25f);
+            if (i == 0 || label_all) {
+                number_on(at[i], center, server_ms[i]);
+            }
+        }
+    }
+    if (!through_server) {
+        for (size_t a = 0; a < nodes.size(); ++a) {
+            for (size_t b = a + 1; b < nodes.size(); ++b) {
+                const auto ms = rtt_between(a, b);
+                draw->AddLine(at[a], at[b], color_for(ms), a == 0 ? 2.0f : 1.25f);
+                if (a == 0 || label_all) {
+                    number_on(at[a], at[b], ms);
+                }
+            }
+        }
+    }
+    const ImU32 background = GetColorU32(ImGuiCol_WindowBg, 1.0f);
+    const ImU32 dim = IM_COL32(150, 150, 150, 255);
+    if (draw_server) {
+        constexpr float Half = 4.5f;
+        draw->AddQuadFilled(ImVec2(center.x, center.y - Half), ImVec2(center.x + Half, center.y),
+                            ImVec2(center.x, center.y + Half), ImVec2(center.x - Half, center.y),
+                            IM_COL32(150, 165, 200, 255));
+        text_at(ImVec2(center.x, center.y + text_h * 0.5f + 6.0f), "server", dim);
+    }
+    for (size_t i = 0; i < nodes.size(); ++i) {
+        draw->AddCircleFilled(at[i], 5.0f, background);
+        draw->AddCircle(at[i], 5.0f, i == 0 ? IM_COL32(245, 245, 245, 255) : dim, 0, 1.5f);
+        const float side = pair || at[i].y >= center.y ? 1.0f : -1.0f;
+        text_at(ImVec2(at[i].x, at[i].y + side * (text_h * 0.5f + 7.0f)),
+                i == 0 ? std::string{"You"} : short_name(nodes[i].label),
+                i == 0 ? IM_COL32(245, 245, 245, 255) : IM_COL32(200, 200, 200, 255));
+    }
+    if (through_server) {
+        for (size_t j = 1; j < nodes.size(); ++j) {
+            const auto ms = rtt_between(0, j);
+            TextDisabled("You to %s", short_name(nodes[j].label).c_str());
+            SameLine(150.0f);
+            TextColored(ColorConvertU32ToFloat4(color_for(ms)), "%s ms", ms_text(ms).c_str());
+        }
+    }
+    TextDisabled(through_server ? "Round trip in ms, through the server"
+                                : "Round trip in ms, direct");
+}
+
+void DrawNetworkOverlay() {
+    auto& n = net_readout;
+    n.Update();
+    const bool web = EmulatorSettings.IsShowPingWeb();
+    const bool compact = web && EmulatorSettings.IsNetworkOverlayCompact();
+    // The window only grows (per layout), so rows coming and going never make it jump.
+    static ImVec2 grown{};
+    static bool grown_compact = false;
+    if (grown_compact != compact) {
+        grown = {};
+        grown_compact = compact;
+    }
+    SetNextWindowPos(ImVec2(10.0f, 40.0f), ImGuiCond_FirstUseEver);
+    SetNextWindowBgAlpha(0.6f);
+    SetNextWindowSizeConstraints(grown, ImVec2(FLT_MAX, FLT_MAX));
+    if (Begin("Network", nullptr,
+              ImGuiWindowFlags_NoNav | ImGuiWindowFlags_NoDecoration |
+                  ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoDocking |
+                  ImGuiWindowFlags_NoFocusOnAppearing)) {
+        KeepWindowInside();
+        if (!compact) {
+            Text("Up   %6.1f kbit/s %4.0f pkt/s", n.sent_kbps, n.sent_pps);
+            Text("Down %6.1f kbit/s %4.0f pkt/s", n.received_kbps, n.received_pps);
+            TextDisabled("Total %.2f MB up, %.2f MB down", double(n.totals.sent_bytes) / 1e6,
+                         double(n.totals.received_bytes) / 1e6);
+        }
+        // The web sits above the socket list, so the list changing never moves it.
+        if (web) {
+            if (!compact) {
+                Separator();
+            }
+            if (n.links) {
+                DrawPingWeb(*n.links, n.links_through_server);
+            } else {
+                // Needs players connected directly, or a sign-in to a server with a ping table.
+                TextDisabled("Ping web: waiting for players");
+            }
+        }
+        if (!compact && !n.rows.empty()) {
+            Separator();
+            constexpr ImGuiTableFlags Flags = ImGuiTableFlags_SizingFixedFit;
+            if (BeginTable("sockets", 3, Flags)) {
+                TableSetupColumn("Socket", ImGuiTableColumnFlags_WidthFixed, 170.0f);
+                TableSetupColumn("Up", ImGuiTableColumnFlags_WidthFixed, 44.0f);
+                TableSetupColumn("Down", ImGuiTableColumnFlags_WidthFixed, 44.0f);
+                TableNextRow();
+                TableNextColumn();
+                TextDisabled("Socket (kbit/s)");
+                TableNextColumn();
+                TextDisabled("up");
+                TableNextColumn();
+                TextDisabled("down");
+                for (const auto& row : n.rows) {
+                    // Rows that were quiet this second stay listed, greyed out.
+                    const bool quiet = row.sent_pps <= 0.0f && row.received_pps <= 0.0f;
+                    const ImVec4 color =
+                        GetStyleColorVec4(quiet ? ImGuiCol_TextDisabled : ImGuiCol_Text);
+                    TableNextRow();
+                    TableNextColumn();
+                    TextColored(color, "%s %s", row.kind.c_str(),
+                                row.peer.empty() ? fmt::format("#{}", row.id).c_str()
+                                                 : row.peer.c_str());
+                    TableNextColumn();
+                    TextColored(color, "%5.1f", row.sent_kbps);
+                    TableNextColumn();
+                    TextColored(color, "%5.1f", row.received_kbps);
+                }
+                EndTable();
+            }
+        }
+        const ImVec2 size = GetWindowSize();
+        grown = ImVec2(std::max(grown.x, size.x), std::max(grown.y, size.y));
+    }
+    End();
+}
+
+void DrawNetworkTab() {
+    SeparatorText("Overlay (applies immediately)");
+    bool show = EmulatorSettings.IsShowNetworkOverlay();
+    if (Checkbox("Show network statistics during games", &show)) {
+        EmulatorSettings.SetShowNetworkOverlay(show);
+    }
+    TextDisabled("Upload and download rate, packets per second, and the active sockets.");
+    TextDisabled("Each socket shows what it talks to; one quiet for 30 s drops off the list.");
+
+    SeparatorText("Ping web");
+    BeginDisabled(!show);
+    bool web = EmulatorSettings.IsShowPingWeb();
+    if (Checkbox("Show the ping web", &web)) {
+        EmulatorSettings.SetShowPingWeb(web);
+    }
+    BeginDisabled(!web);
+    bool compact = EmulatorSettings.IsNetworkOverlayCompact();
+    if (Checkbox("Compact: ping web only", &compact)) {
+        EmulatorSettings.SetNetworkOverlayCompact(compact);
+    }
+    EndDisabled();
+    EndDisabled();
+    int slow_ms = EmulatorSettings.GetSlowLinkMs();
+    if (SliderInt("Slow link (ms)", &slow_ms, 40, 400)) {
+        EmulatorSettings.SetSlowLinkMs(slow_ms);
+    }
+    TextDisabled("Round trips between all players and to the game server.");
+    TextDisabled("At or above the slow mark a line turns red and dashed, and the log notes it.");
+}
+
 void DrawAutopilotTab() {
     // Test autopilot (NHLPORT_AUTOPILOT sets the start values).
     SeparatorText("Test autopilot");
@@ -776,6 +1248,10 @@ void DrawPerformancePanel() {
         }
         if (BeginTabItem("Account")) {
             DrawAccountTab();
+            EndTabItem();
+        }
+        if (BeginTabItem("Network")) {
+            DrawNetworkTab();
             EndTabItem();
         }
         if (BeginTabItem("Autopilot")) {
@@ -872,6 +1348,12 @@ void L::Draw() {
             DrawSimple();
         }
         End();
+    }
+
+    ::Core::Net::P2P::SetSlowLinkThresholdMs(
+        static_cast<u32>(std::max(EmulatorSettings.GetSlowLinkMs(), 1)));
+    if (net_overlay_from_env || EmulatorSettings.IsShowNetworkOverlay()) {
+        DrawNetworkOverlay();
     }
 
     if (IsKeyPressed(ImGuiKey_Home, false)) {

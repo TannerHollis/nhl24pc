@@ -1790,16 +1790,17 @@ int PS4_SYSV_ABI sceHttpSendRequest(int reqId, const void* postData, u64 size) {
                                          std::to_string(xml.size()) + "\r\n\r\n";
             success_event_bits =
                 ORBIS_HTTP_NB_EVENT_IN | ORBIS_HTTP_NB_EVENT_OUT | ORBIS_HTTP_NB_EVENT_RESOLVED;
-            Libraries::Net::Trace::Note("redirector answered locally: use 127.0.0.1:" +
+            Libraries::Net::Trace::Note("redirector answered locally: use " +
+                                        Libraries::Net::Trace::ServerHost() + ":" +
                                         std::to_string(Libraries::Net::Trace::BlazeSinkPort) +
                                         ", not encrypted");
         } else if (Libraries::Net::Trace::Enabled()) {
-            // nhlport trace mode: every web request goes to the stand-in on this PC, plain HTTP.
+            // nhlport trace mode: every web request goes to the stand-in, plain HTTP.
             SendRequestPlan routed = plan;
             routed.headers.emplace_back("X-Standin-Host", plan.host);
             routed.headers.emplace_back("X-Standin-Scheme", plan.scheme);
             routed.scheme = "http";
-            routed.host = "127.0.0.1";
+            routed.host = Libraries::Net::Trace::ServerHost();
             routed.port = Libraries::Net::Trace::WebSinkPort;
             routed.ctx_has_loaded_certs = false;
             worker_errno = RunRealHttpRequest(routed, local_res, success_event_bits);

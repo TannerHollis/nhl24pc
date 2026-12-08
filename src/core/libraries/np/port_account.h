@@ -5,6 +5,7 @@
 #include <functional>
 #include <optional>
 #include <string>
+#include <vector>
 
 #include "common/types.h"
 
@@ -69,6 +70,17 @@ bool HoldingSignIn();
 /// sceUserServiceGetUserName reports each name it hands to the game (logged when it changes), so
 /// the page can tell when the game still shows an older name.
 void NoteUserNameGiven(const std::string& name);
+/// One player of the current game, as the account server measures them.
+struct ServerPing {
+    std::string name;
+    std::optional<u32> ms; // round trip to the server
+    bool you = false;
+};
+/// Round trips of everyone in this player's current game, from the account server (empty when
+/// not in a game; nullopt when not signed in or the server has no ping table). Calling it keeps a
+/// background poll running for a few seconds, so call it while the numbers are shown.
+std::optional<std::vector<ServerPing>> ServerPingTable();
+
 /// Called once when the hold ends; np_manager uses it to report the SignedIn state change.
 void SetSignInReleasedHandler(std::function<void()> handler);
 

@@ -903,6 +903,18 @@ NetResult SocketGetHostOption(s32 id, int level, int name, void* value, socklen_
                          : Host::LastError());
 }
 
+NetResult SocketTcpRoundTripUs(s32 id) {
+    const auto s = g_objects.Get<GuestSocket>(id);
+    if (!s) {
+        return NetResult::Fail(Error::BadF);
+    }
+    if (s->IsP2P() || s->type != SOCK_STREAM) {
+        return NetResult::Fail(Error::NoProtoOpt);
+    }
+    const auto r = Host::TcpRoundTripUs(s->native);
+    return r.error == Error::Ok ? NetResult::Ok(r.value) : NetResult::Fail(r.error);
+}
+
 NetResult SocketGetInfo(s32 id, SocketInfo* info) {
     const auto s = g_objects.Get<GuestSocket>(id);
     if (!s) {

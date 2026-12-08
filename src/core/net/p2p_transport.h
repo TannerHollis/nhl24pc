@@ -11,6 +11,8 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
+#include <string>
 #include <thread>
 
 #include "core/net/p2p_tcp.h"
@@ -70,6 +72,11 @@ struct TransportConfig {
     // TODO: NAT changes the addresses in the pseudo-header, so peer checksums may not
     // match. Off until tested.
     bool verify_stream_checksum = false;
+    // Round trip to the game server in microseconds, shared with the other players. Called from
+    // the transport thread without the transport lock held, about once a second.
+    std::function<std::optional<u32>()> server_rtt_us;
+    // A link to another player crossed the slow threshold (slow == true) or recovered.
+    std::function<void(const std::string& name, float rtt_ms, bool slow)> on_slow_link;
 };
 
 class ReadinessFlag {
@@ -105,6 +112,8 @@ struct ConnectionKey {
 };
 
 class Transport;
+class LinkMonitor;
+struct LinkView;
 struct DatagramBinding;
 struct Connection;
 struct ListenerState;
@@ -206,6 +215,9 @@ public:
 
     void SetOutgoingLossForTesting(double probability);
 
+    /// Round trips between this player and the others it exchanges game traffic with.
+    LinkView Links() const;
+
 private:
     friend class DatagramSocket;
     friend class StreamSocket;
@@ -217,6 +229,11 @@ private:
     void HandleStreamSegment(std::span<const u8> bytes, const Endpoint& from,
                              Clock::time_point now);
     void HandleDatagram(Codec::Decoded& decoded, const Endpoint& from);
+    bool HandleLinkProbe(const Codec::Decoded& decoded, const Endpoint& from,
+                         Clock::time_point now);
+    void SendLinkProbe(std::span<const u8> payload, const Endpoint& to);
+    // Transport lock not held. Empty when it is not time for a new sample.
+    std::optional<std::optional<u32>> SampleServerRtt(Clock::time_point now);
     void RunTimers(Clock::time_point now);
     std::optional<Clock::time_point> EarliestDeadline() const;
 
@@ -245,6 +262,8 @@ private:
     u64 iss_state_;
     double loss_for_testing_ = 0.0;
     u64 loss_rng_ = 0x9e3779b97f4a7c15ull;
+    std::unique_ptr<LinkMonitor> links_;
+    Clock::time_point next_server_sample_{};
 
     std::thread thread_;
     std::atomic<bool> stop_{false};

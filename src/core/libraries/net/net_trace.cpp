@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -208,15 +209,22 @@ void SinkThread() {
 
 std::string RedirectorReply() {
     static std::once_flag started;
-    std::call_once(started, [] { std::thread{SinkThread}.detach(); });
+    if (ServerAddress() == 0) {
+        std::call_once(started, [] { std::thread{SinkThread}.detach(); });
+    }
+    const u32 ip_host_order = ServerAddress() != 0 ? ntohl(ServerAddress()) : 0x7f000001u;
     // ServerInstanceInfo in the same XML dialect as the game's request: address is a union
     // (member 0 = IP address), ip as a host-order integer.
     return "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
            "<serverinstanceinfo>\n"
            "  <address member=\"0\">\n"
            "    <valu>\n"
-           "      <hostname>127.0.0.1</hostname>\n"
-           "      <ip>2130706433</ip>\n"
+           "      <hostname>" +
+           ServerHost() +
+           "</hostname>\n"
+           "      <ip>" +
+           std::to_string(ip_host_order) +
+           "</ip>\n"
            "      <port>" +
            std::to_string(BlazeSinkPort) +
            "</port>\n"
@@ -255,6 +263,54 @@ bool IsThisPC(u32 addr_be) {
         return list;
     }();
     return std::find(own.begin(), own.end(), addr_be) != own.end();
+}
+
+namespace {
+u32 ServerFromEnv() {
+    const char* v = std::getenv("NHLPORT_SERVER");
+    in_addr parsed{};
+    if (v == nullptr || *v == '\0') {
+        return 0;
+    }
+    if (inet_pton(AF_INET, v, &parsed) != 1) {
+        Note(std::string{"NHLPORT_SERVER '"} + v + "' is not an IPv4 address; using this PC");
+        return 0;
+    }
+    return static_cast<u32>(parsed.s_addr);
+}
+
+const u32 g_server_env = ServerFromEnv();
+std::atomic<u32> g_server{g_server_env};
+} // namespace
+
+u32 ServerAddress() {
+    return g_server.load(std::memory_order_relaxed);
+}
+
+void SetServerAddress(u32 addr_be) {
+    if (g_server_env != 0) {
+        return;
+    }
+    const u32 address = IsThisPC(addr_be) ? 0 : addr_be;
+    if (g_server.exchange(address) != address) {
+        Note("stand-in is now at " + ServerHost() + " (the account server)");
+    }
+}
+
+std::string ServerHost() {
+    const u32 address = ServerAddress();
+    if (address == 0) {
+        return "127.0.0.1";
+    }
+    char text[INET_ADDRSTRLEN] = {};
+    in_addr a{};
+    a.s_addr = address;
+    inet_ntop(AF_INET, &a, text, sizeof(text));
+    return text;
+}
+
+bool IsStandinHost(u32 addr_be) {
+    return IsThisPC(addr_be) || (ServerAddress() != 0 && addr_be == ServerAddress());
 }
 
 } // namespace Libraries::Net::Trace

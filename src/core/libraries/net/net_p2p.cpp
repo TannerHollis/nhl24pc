@@ -7,6 +7,7 @@
 #include <iterator>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <span>
 #include <string>
 #include <utility>
@@ -20,6 +21,7 @@
 #include "core/libraries/net/net_translate.h"
 #include "core/net/guest_net.h"
 #include "core/net/p2p_codec.h"
+#include "core/net/p2p_link_monitor.h"
 
 namespace Libraries::Net {
 
@@ -80,6 +82,40 @@ void LogBroadcast(std::span<const u8> packet, const P2P::Endpoint& from) {
                 address, from.Port(), packet.size(), hex, packet.size() > shown ? " ..." : "");
 }
 
+// The game server is taken to be the busiest connected TCP socket outside the P2P transport.
+std::optional<u32> ServerRoundTripUs() {
+    std::optional<std::pair<u64, OrbisNetId>> busiest;
+    for (const auto& s : TrafficBySocket()) {
+        Core::Net::SocketInfo info{};
+        if (Core::Net::SocketGetInfo(s.id, &info).error != Error::Ok || info.p2p ||
+            info.type != SOCK_STREAM || !info.connected) {
+            continue;
+        }
+        const u64 bytes = s.counts.sent_bytes + s.counts.received_bytes;
+        if (!busiest || bytes > busiest->first) {
+            busiest = {bytes, s.id};
+        }
+    }
+    if (!busiest) {
+        return std::nullopt;
+    }
+    const auto r = Core::Net::SocketTcpRoundTripUs(busiest->second);
+    if (r.error != Error::Ok || r.value <= 0) {
+        return std::nullopt;
+    }
+    return static_cast<u32>(r.value);
+}
+
+void LogSlowLink(const std::string& name, float rtt_ms, bool slow) {
+    const std::string who = name.empty() ? "a player" : fmt::format("'{}'", name);
+    if (slow) {
+        LOG_WARNING(Lib_Net, "P2P link to {} is slow: {:.0f} ms round trip (threshold {} ms)", who,
+                    rtt_ms, P2P::SlowLinkThresholdMs());
+    } else {
+        LOG_INFO(Lib_Net, "P2P link to {} recovered: {:.0f} ms round trip", who, rtt_ms);
+    }
+}
+
 constexpr u16 P2PPortFallbacks = 16;
 
 u16 StartLocked(P2PState& state, u16 udp_port, bool allow_fallback) {
@@ -89,6 +125,8 @@ u16 StartLocked(P2PState& state, u16 udp_port, bool allow_fallback) {
     P2P::TransportConfig config;
     config.signaling_channels = ChannelCount;
     config.classify_signaling = ClassifySignaling;
+    config.server_rtt_us = ServerRoundTripUs;
+    config.on_slow_link = LogSlowLink;
     const auto try_port = [&](u16 port, Error* error) {
         auto codec = std::make_unique<P2P::FramingCodec>(state.keyring, LogBroadcast);
         return P2P::Transport::Create(AF_INET, P2P::Endpoint::IPv4("0.0.0.0", port),
@@ -266,6 +304,19 @@ u16 GetP2PBoundPort() {
     auto& state = P2PStateInstance();
     std::scoped_lock lock{state.mutex};
     return state.transport ? state.transport->BoundPort() : 0;
+}
+
+std::optional<P2P::LinkView> GetP2PLinks() {
+    std::shared_ptr<P2P::Transport> transport;
+    {
+        auto& state = P2PStateInstance();
+        std::scoped_lock lock{state.mutex};
+        transport = state.transport;
+    }
+    if (!transport) {
+        return std::nullopt;
+    }
+    return transport->Links();
 }
 
 u32 GetP2PAdvertisedAddr() {

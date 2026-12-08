@@ -195,6 +195,10 @@ struct GeneralSettings {
     Setting<bool> show_splash{false};
     Setting<bool> discord_rpc_enabled{false};
     Setting<bool> show_fps_counter{false};
+    Setting<bool> show_network_overlay{false};
+    Setting<bool> show_ping_web{true};
+    Setting<bool> network_overlay_compact{false};
+    Setting<int> slow_link_ms{150};
     Setting<int> console_language{1};
     Setting<int> big_picture_scale{1000};
     Setting<int> big_picture_folder_depth{2};
@@ -226,6 +230,7 @@ NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE(GeneralSettings, install_dirs, addon_install_
                                    extra_dmem_in_mbytes, extra_fmem_in_mbytes,
                                    trophy_popup_disabled, trophy_notification_duration, show_splash,
                                    trophy_notification_side, discord_rpc_enabled, show_fps_counter,
+                                   show_network_overlay, show_ping_web, network_overlay_compact, slow_link_ms,
                                    console_language, big_picture_scale, big_picture_folder_depth,
                                    redzone_patches)
 
@@ -696,6 +701,10 @@ public:
     SETTING_FORWARD_BOOL(m_general, ShowSplash, show_splash)
     SETTING_FORWARD_BOOL(m_general, DiscordRPCEnabled, discord_rpc_enabled)
     SETTING_FORWARD_BOOL(m_general, ShowFpsCounter, show_fps_counter)
+    SETTING_FORWARD_BOOL(m_general, ShowNetworkOverlay, show_network_overlay)
+    SETTING_FORWARD_BOOL(m_general, ShowPingWeb, show_ping_web)
+    SETTING_FORWARD_BOOL(m_general, NetworkOverlayCompact, network_overlay_compact)
+    SETTING_FORWARD(m_general, SlowLinkMs, slow_link_ms)
     SETTING_FORWARD(m_general, ConsoleLanguage, console_language)
     SETTING_FORWARD(m_general, BigPictureScale, big_picture_scale)
     SETTING_FORWARD(m_general, BigPictureFolderDepth, big_picture_folder_depth)

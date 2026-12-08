@@ -33,6 +33,7 @@ constexpr u8 FlagDigest = 0x20; // communication ID follows
 constexpr u8 KindDatagram = 3;
 constexpr u8 KindStream = 7;
 constexpr u16 SignalingVport = 0xFFFF;
+constexpr u16 LinkProbeVport = 0xFFFE; // emulator round-trip probes (p2p_link_monitor.h)
 } // namespace Wire
 
 using CommunicationId = std::array<u8, 4>;

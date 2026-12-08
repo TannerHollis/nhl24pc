@@ -9,9 +9,9 @@
 namespace Libraries::Net::Trace {
 
 /// nhlport: NHLPORT_NET_TRACE=1. The game is told the network cable is in, every host name it
-/// looks up is answered with this PC's own address, connections and datagrams to anywhere but
-/// this PC are refused, and all of it is written to <user>/log/nhl24_net_trace.log. Nothing
-/// leaves the machine: the point is to learn which servers and services the game asks for.
+/// looks up is answered with the stand-in's address (this PC by default), connections and
+/// datagrams to anywhere but this PC and the stand-in are refused, and all of it is written to <user>/log/nhl24_net_trace.log. Nothing
+/// leaves the machine, except to the stand-in machine NHLPORT_SERVER names (ServerAddress()).
 bool Enabled();
 
 /// nhlport: NHLPORT_TRACE_PLAYER=N (default 1) picks which stand-in identity this copy signs in
@@ -40,8 +40,8 @@ inline constexpr u16 BlazeSinkPort = 10041;
 /// PlayStation web API's) goes there, with the original host in an "X-Standin-Host" header.
 inline constexpr u16 WebSinkPort = 10080;
 
-/// The reply to EA's "which server do I use" request (redirector/getServerInstance): this PC,
-/// BlazeSinkPort, not encrypted. Starts the listener on that port the first time.
+/// The reply to EA's "which server do I use" request (redirector/getServerInstance): the stand-in
+/// (ServerHost()), BlazeSinkPort, not encrypted. On this PC, starts the listener the first time.
 std::string RedirectorReply();
 
 /// True for 127.0.0.0/8 (address in network byte order).
@@ -50,5 +50,21 @@ bool IsLoopback(u32 addr_be);
 /// True for loopback and for this PC's own IPv4 addresses (network byte order): a second copy of
 /// the game on this PC is reached through them.
 bool IsThisPC(u32 addr_be);
+
+/// The machine the stand-in runs on (network byte order), 0 for this PC: the redirector reply,
+/// web requests and the port's own services point there, and connections and datagrams to it
+/// are allowed. Follows the signed-in account server (SetServerAddress); NHLPORT_SERVER=<IPv4>
+/// overrides it for unattended tests.
+u32 ServerAddress();
+
+/// Points game traffic at the account server's machine once a sign-in succeeds (ignored while
+/// NHLPORT_SERVER is set; this PC's own addresses mean local).
+void SetServerAddress(u32 addr_be);
+
+/// The stand-in's address as text: NHLPORT_SERVER, or "127.0.0.1" when unset.
+std::string ServerHost();
+
+/// True where trace mode lets traffic go: this PC, or the NHLPORT_SERVER machine.
+bool IsStandinHost(u32 addr_be);
 
 } // namespace Libraries::Net::Trace

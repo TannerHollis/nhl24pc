@@ -22,6 +22,7 @@
 #include <cerrno>
 #include <fcntl.h>
 #include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <poll.h>
 #include <sys/ioctl.h>
 #include <unistd.h>
@@ -454,6 +455,33 @@ IoResult BytesReadable(NativeSocket s) {
     }
 #endif
     return {static_cast<s64>(n), Error::Ok};
+}
+
+IoResult TcpRoundTripUs(NativeSocket s) {
+#ifdef _WIN32
+    DWORD version = 0;
+    TCP_INFO_v0 info{};
+    DWORD returned = 0;
+    if (WSAIoctl(s, SIO_TCP_INFO, &version, sizeof(version), &info, sizeof(info), &returned,
+                 nullptr, nullptr) != 0) {
+        return {0, LastError()};
+    }
+    return {static_cast<s64>(info.RttUs), Error::Ok};
+#elif defined(__linux__)
+    tcp_info info{};
+    socklen_t len = sizeof(info);
+    if (getsockopt(s, IPPROTO_TCP, TCP_INFO, &info, &len) != 0) {
+        return {0, LastError()};
+    }
+    return {static_cast<s64>(info.tcpi_rtt), Error::Ok};
+#else
+    tcp_connection_info info{};
+    socklen_t len = sizeof(info);
+    if (getsockopt(s, IPPROTO_TCP, TCP_CONNECTION_INFO, &info, &len) != 0) {
+        return {0, LastError()};
+    }
+    return {static_cast<s64>(info.tcpi_srtt) * 1000, Error::Ok};
+#endif
 }
 
 NativeSocket Accept(NativeSocket s, sockaddr* addr, socklen_t* len, Error* error) {

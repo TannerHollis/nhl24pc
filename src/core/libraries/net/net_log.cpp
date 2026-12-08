@@ -253,6 +253,7 @@ struct Traffic {
 
 std::mutex g_traffic_mutex;
 std::map<OrbisNetId, Traffic> g_traffic; // guarded by g_traffic_mutex
+TrafficCounts g_totals;                  // guarded by g_traffic_mutex
 
 } // namespace
 
@@ -262,10 +263,33 @@ void CountTraffic(OrbisNetId s, bool sent, s64 bytes) {
     if (sent) {
         t.sent_bytes += static_cast<u64>(bytes);
         ++t.sent_calls;
+        g_totals.sent_bytes += static_cast<u64>(bytes);
+        ++g_totals.sent_calls;
     } else {
         t.received_bytes += static_cast<u64>(bytes);
         ++t.received_calls;
+        g_totals.received_bytes += static_cast<u64>(bytes);
+        ++g_totals.received_calls;
     }
+}
+
+TrafficCounts TrafficTotals() {
+    std::scoped_lock lock{g_traffic_mutex};
+    return g_totals;
+}
+
+std::vector<SocketTraffic> TrafficBySocket() {
+    std::scoped_lock lock{g_traffic_mutex};
+    std::vector<SocketTraffic> out;
+    out.reserve(g_traffic.size());
+    for (const auto& [id, t] : g_traffic) {
+        out.push_back(SocketTraffic{
+            .id = id,
+            .counts = {t.sent_bytes, t.sent_calls, t.received_bytes, t.received_calls},
+            .peers = {t.peers.begin(), t.peers.end()},
+        });
+    }
+    return out;
 }
 
 void NoteP2PPeer(OrbisNetId s, bool sent, const OrbisNetSockaddr* addr, u32 len) {

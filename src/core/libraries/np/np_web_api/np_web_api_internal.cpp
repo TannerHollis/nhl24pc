@@ -780,7 +780,7 @@ s32 sendRequest(s64 requestId, s32 partIndex, const void* pData, u64 dataSize, s
     if (request->http_request_id == 0) {
         // nhlport trace mode: PSN web API calls go to the stand-in, the API group in the path.
         std::string base_url = Libraries::Net::Trace::Enabled()
-                                   ? "http://127.0.0.1:" +
+                                   ? "http://" + Libraries::Net::Trace::ServerHost() + ":" +
                                          std::to_string(Libraries::Net::Trace::WebSinkPort) +
                                          "/psn/" + request->userApiGroup
                                    : EmulatorSettings.GetShadNetWebApiServer();

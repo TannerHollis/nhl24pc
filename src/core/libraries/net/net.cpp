@@ -1030,10 +1030,10 @@ s32 PS4_SYSV_ABI sceNetConnect(OrbisNetId s, const OrbisNetSockaddr* addr, u32 a
     if (Trace::Enabled() && addr != nullptr) {
         const bool local = addr->sa_family == ORBIS_NET_AF_INET &&
                            addrlen >= sizeof(OrbisNetSockaddrIn) &&
-                           Trace::IsThisPC(
+                           Trace::IsStandinHost(
                                reinterpret_cast<const OrbisNetSockaddrIn*>(addr)->sin_addr);
         Trace::NoteOnce(fmt::format("connect  {}{}", FormatSockaddr(addr, addrlen),
-                                    local ? "" : "  -> refused (not this PC)"));
+                                    local ? "" : "  -> refused (not the stand-in)"));
         if (!local) {
             return SetErrno(ORBIS_NET_ECONNREFUSED);
         }
@@ -2349,10 +2349,10 @@ s32 PS4_SYSV_ABI sceNetSendto(OrbisNetId s, const void* buf, u64 len, s32 flags,
     if (Trace::Enabled() && addr != nullptr) {
         const bool local = addr->sa_family == ORBIS_NET_AF_INET &&
                            addrlen >= sizeof(OrbisNetSockaddrIn) &&
-                           Trace::IsThisPC(
+                           Trace::IsStandinHost(
                                reinterpret_cast<const OrbisNetSockaddrIn*>(addr)->sin_addr);
         Trace::NoteOnce(fmt::format("datagram {} ({} bytes){}", FormatSockaddr(addr, addrlen), len,
-                                    local ? "" : "  -> dropped (not this PC)"));
+                                    local ? "" : "  -> dropped (not the stand-in)"));
         if (!local) {
             return static_cast<s32>(len);
         }

@@ -81,9 +81,10 @@ s32 Lookup(std::string hostname, bool allow_literal, std::vector<u32>* addrs) {
         }
     }
     if (Trace::Enabled()) {
-        // Trace mode: no DNS query is sent; every name resolves to this PC.
-        Trace::NoteOnce(fmt::format("lookup   {}  -> answered 127.0.0.1", hostname));
-        addrs->push_back(htonl(INADDR_LOOPBACK));
+        // Trace mode: no DNS query is sent; every name resolves to the stand-in.
+        Trace::NoteOnce(fmt::format("lookup   {}  -> answered {}", hostname, Trace::ServerHost()));
+        addrs->push_back(Trace::ServerAddress() != 0 ? Trace::ServerAddress()
+                                                     : htonl(INADDR_LOOPBACK));
         return 0;
     }
     if (!IsOnline()) {

@@ -5,6 +5,8 @@
 #include <cstring>
 #include <tuple>
 
+#include "core/net/p2p_codec.h"
+#include "core/net/p2p_link_monitor.h"
 #include "core/net/p2p_transport.h"
 
 #ifndef _WIN32
@@ -123,7 +125,7 @@ Transport::Transport(int family, std::unique_ptr<Codec> codec, const TransportCo
       signaling_(std::max<size_t>(config.signaling_channels, 1)),
       iss_state_(static_cast<u64>(Clock::now().time_since_epoch().count()) ^
                  reinterpret_cast<uintptr_t>(this)),
-      receive_buffer_(65536) {}
+      links_(std::make_unique<LinkMonitor>(config.on_slow_link)), receive_buffer_(65536) {}
 
 std::shared_ptr<Transport> Transport::Create(int family, const Endpoint& bind_address,
                                              std::unique_ptr<Codec> codec,
@@ -210,10 +212,14 @@ void Transport::ThreadMain() {
         if (result == Host::WaitResult::Woken) {
             kick_.Drain();
         }
+        const auto server_rtt = SampleServerRtt(Clock::now());
 
         std::scoped_lock lock{mutex_};
         sleeping_until_ = Clock::time_point::min();
         const auto now = Clock::now();
+        if (server_rtt) {
+            links_->SetServerRtt(*server_rtt);
+        }
         for (int i = 0; i < 1024; ++i) { // don't starve timers
             sockaddr_storage from{};
             socklen_t from_len = sizeof(from);
@@ -237,10 +243,49 @@ std::optional<Clock::time_point> Transport::EarliestDeadline() const {
             earliest = d;
         }
     }
+    if (const auto d = links_->NextDeadline(); d && (!earliest || *d < *earliest)) {
+        earliest = d;
+    }
     return earliest;
 }
 
+std::optional<std::optional<u32>> Transport::SampleServerRtt(Clock::time_point now) {
+    if (!config_.server_rtt_us || now < next_server_sample_) {
+        return std::nullopt;
+    }
+    next_server_sample_ = now + LinkMonitor::ProbeInterval;
+    return config_.server_rtt_us();
+}
+
+LinkView Transport::Links() const {
+    std::scoped_lock lock{mutex_};
+    return links_->View();
+}
+
+void Transport::SendLinkProbe(std::span<const u8> payload, const Endpoint& to) {
+    SendPacket(
+        codec_->EncodeDatagram(Wire::LinkProbeVport, Wire::LinkProbeVport, payload, to, {}), to);
+}
+
+bool Transport::HandleLinkProbe(const Codec::Decoded& decoded, const Endpoint& from,
+                                Clock::time_point now) {
+    if (decoded.src_vport != Wire::LinkProbeVport || decoded.dst_vport != Wire::LinkProbeVport) {
+        return false;
+    }
+    std::vector<u8> reply;
+    if (!links_->HandleProbe(decoded.payload, from, now, &reply)) {
+        return false;
+    }
+    if (!reply.empty()) {
+        SendLinkProbe(reply, from);
+    }
+    return true;
+}
+
 void Transport::RunTimers(Clock::time_point now) {
+    for (const auto& [to, probe] : links_->Tick(now)) {
+        SendLinkProbe(probe, to);
+    }
     std::vector<std::shared_ptr<Connection>> due;
     for (const auto& [_, connection] : connections_) {
         if (const auto d = connection->tcp->NextDeadline(); d && *d <= now) {
@@ -308,6 +353,12 @@ u16 Transport::AllocateVport(bool stream) {
 void Transport::HandlePacket(std::span<const u8> packet, const Endpoint& from,
                              Clock::time_point now) {
     Codec::Decoded decoded = codec_->Decode(packet, from);
+    if (decoded.kind == Codec::Kind::Datagram && HandleLinkProbe(decoded, from, now)) {
+        return;
+    }
+    if (decoded.kind != Codec::Kind::Invalid) {
+        links_->NoteHeard(from, now);
+    }
     switch (decoded.kind) {
     case Codec::Kind::Stream:
         HandleStreamSegment(decoded.payload, from, now);

@@ -356,6 +356,7 @@ set(NET_CORE_SOURCES
     ${CMAKE_SOURCE_DIR}/src/core/net/host_net.cpp
     ${CMAKE_SOURCE_DIR}/src/core/net/p2p_codec.cpp
     ${CMAKE_SOURCE_DIR}/src/core/net/p2p_crypto.cpp
+    ${CMAKE_SOURCE_DIR}/src/core/net/p2p_link_monitor.cpp
     ${CMAKE_SOURCE_DIR}/src/core/net/p2p_transport.cpp
     ${CMAKE_SOURCE_DIR}/src/core/net/p2p_tcp.cpp
 )
@@ -373,6 +374,7 @@ add_executable(shadps4_net_test
     network/test_net_host.cpp
     network/test_net_p2p_codec.cpp
     network/test_net_p2p_guest.cpp
+    network/test_net_p2p_links.cpp
     network/test_net_p2p_tcp.cpp
 )
 

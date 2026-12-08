@@ -81,6 +81,8 @@ struct SocketInfo {
     Host::Error pending_error;
 };
 NetResult SocketGetInfo(s32 id, SocketInfo* info);
+// Microseconds; connected host TCP sockets only.
+NetResult SocketTcpRoundTripUs(s32 id);
 
 struct SocketAttributes {
     std::array<char, 32> name{}; // SO_NAME

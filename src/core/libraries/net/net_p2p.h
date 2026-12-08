@@ -4,8 +4,10 @@
 #pragma once
 
 #include <memory>
+#include <optional>
 
 #include "common/types.h"
+#include "core/net/p2p_link_view.h"
 
 namespace Core::Net::P2P {
 class Keyring;
@@ -22,6 +24,8 @@ bool EnsureP2PTransport();
 bool P2PTransportIsReady();
 u16 GetP2PConfiguredPort(); // host order
 u16 GetP2PBoundPort();      // host order, 0 when not running
+// Round trips to the other players, while the transport runs.
+std::optional<Core::Net::P2P::LinkView> GetP2PLinks();
 u32 GetP2PAdvertisedAddr(); // Network order, 0 if unknown.
 u16 GetP2PAdvertisedPort();
 int P2PSignalingSendTo(const void* data, u32 len, u32 dest_addr, u16 dest_port);

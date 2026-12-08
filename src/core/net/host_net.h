@@ -131,6 +131,8 @@ Error Connect(NativeSocket s, const sockaddr* addr, socklen_t len);
 Error PendingSocketError(NativeSocket s);
 // Bytes ready to read (FIONREAD).
 IoResult BytesReadable(NativeSocket s);
+// Smoothed round-trip time of a connected TCP socket, in microseconds, as the OS measures it.
+IoResult TcpRoundTripUs(NativeSocket s);
 NativeSocket Accept(NativeSocket s, sockaddr* addr, socklen_t* len, Error* error);
 // addr == nullptr uses send()/recv().
 IoResult SendTo(NativeSocket s, const void* buf, size_t len, int flags, const sockaddr* addr,
