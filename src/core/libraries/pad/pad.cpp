@@ -16,8 +16,10 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdlib>
+#include <fstream>
 #include <array>
 #include <atomic>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -581,6 +583,9 @@ struct AutopilotOutput {
 //                 (default 1500); buttons: cross circle square triangle up down left right
 //                 l1 r1 l2 r2 options; "<button>*<n>" repeats it n times
 // Example (main menu -> NHL Threes Online): "signin:2,idle:9000,r1,down*4,cross"
+// NHLPORT_AUTOPILOT_CMD=<file>: lines appended to the file while the game runs are more script
+// steps, for steering by hand from screenshots. The autopilot then presses nothing but the script,
+// in menus and matches alike.
 struct AutopilotScriptStep {
     enum class Kind { Press, Tap, Idle, SignIn } kind = Kind::Idle;
     OrbisPadButtonDataOffset button = OrbisPadButtonDataOffset::None;
@@ -594,13 +599,8 @@ void AutopilotNoteSignInCode() {
     LOG_WARNING(Lib_Pad, "[autopilot] sign-in code request {}", n);
 }
 
-static std::vector<AutopilotScriptStep> ParseAutopilotScript() {
+static void AppendAutopilotSteps(std::string_view rest, std::vector<AutopilotScriptStep>& steps) {
     using Kind = AutopilotScriptStep::Kind;
-    std::vector<AutopilotScriptStep> steps;
-    const char* v = std::getenv("NHLPORT_AUTOPILOT_SCRIPT");
-    if (!v || !*v) {
-        return steps;
-    }
     static constexpr std::pair<std::string_view, OrbisPadButtonDataOffset> names[] = {
         {"cross", OrbisPadButtonDataOffset::Cross},       {"circle", OrbisPadButtonDataOffset::Circle},
         {"square", OrbisPadButtonDataOffset::Square},     {"triangle", OrbisPadButtonDataOffset::Triangle},
@@ -610,7 +610,6 @@ static std::vector<AutopilotScriptStep> ParseAutopilotScript() {
         {"l2", OrbisPadButtonDataOffset::L2},             {"r2", OrbisPadButtonDataOffset::R2},
         {"options", OrbisPadButtonDataOffset::Options},
     };
-    std::string_view rest{v};
     while (!rest.empty()) {
         const size_t comma = rest.find(',');
         std::string_view item = rest.substr(0, comma);
@@ -652,11 +651,48 @@ static std::vector<AutopilotScriptStep> ParseAutopilotScript() {
             steps.push_back({Kind::Press, it->second, 0});
         }
     }
+}
+
+static std::vector<AutopilotScriptStep> ParseAutopilotScript() {
+    std::vector<AutopilotScriptStep> steps;
+    const char* v = std::getenv("NHLPORT_AUTOPILOT_SCRIPT");
+    if (!v || !*v) {
+        return steps;
+    }
+    AppendAutopilotSteps(v, steps);
     LOG_WARNING(Lib_Pad, "[autopilot] script of {} step(s): {}", steps.size(), v);
     return steps;
 }
 
-static const std::vector<AutopilotScriptStep> autopilot_script = ParseAutopilotScript();
+static std::vector<AutopilotScriptStep> autopilot_script = ParseAutopilotScript();
+
+static const char* const autopilot_command_file = [] {
+    const char* v = std::getenv("NHLPORT_AUTOPILOT_CMD");
+    return v && *v ? v : nullptr;
+}();
+
+// Appends the complete lines added to the command file since the last look (at most 5 a second).
+static void ReadAutopilotCommands(s64 ms) {
+    static s64 next_look_ms = 0;
+    static size_t consumed = 0;
+    if (!autopilot_command_file || ms < next_look_ms) {
+        return;
+    }
+    next_look_ms = ms + 200;
+    std::ifstream file{autopilot_command_file, std::ios::binary};
+    if (!file || !file.seekg(static_cast<std::streamoff>(consumed))) {
+        return;
+    }
+    std::string line;
+    while (std::getline(file, line) && !file.eof()) {
+        consumed += line.size() + 1;
+        if (!line.empty() && line.back() == '\r') {
+            line.pop_back();
+        }
+        LOG_WARNING(Lib_Pad, "[autopilot] command: {}", line);
+        AppendAutopilotSteps(line, autopilot_script);
+    }
+}
 
 // What the script presses at <ms> after the autopilot started; nullopt once it is over.
 static std::optional<OrbisPadButtonDataOffset> AutopilotScriptButtons(s64 ms, s64 period_ms) {
@@ -667,6 +703,9 @@ static std::optional<OrbisPadButtonDataOffset> AutopilotScriptButtons(s64 ms, s6
     }();
     static size_t index = 0;
     static s64 step_start = -1;
+    static std::mutex mutex;
+    std::scoped_lock lock{mutex};
+    ReadAutopilotCommands(ms);
     while (index < autopilot_script.size()) {
         const auto& step = autopilot_script[index];
         if (step_start < 0) {
@@ -707,6 +746,9 @@ static std::optional<OrbisPadButtonDataOffset> AutopilotScriptButtons(s64 ms, s6
     if (!autopilot_script.empty() && step_start != -2) {
         LOG_WARNING(Lib_Pad, "[autopilot] script done at {} ms; plain tapping from here", ms);
         step_start = -2;
+    }
+    if (autopilot_command_file) {
+        return OrbisPadButtonDataOffset::None;
     }
     return std::nullopt;
 }
@@ -767,7 +809,7 @@ static AutopilotOutput AutopilotProduce() {
         out.buttons = *window;
         return out;
     }
-    if (!in_match) {
+    if (!in_match || autopilot_command_file) {
         if (const auto scripted = AutopilotScriptButtons(ms, period_ms)) {
             out.buttons = *scripted;
             return out;
