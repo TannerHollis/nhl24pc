@@ -15,6 +15,7 @@
 #include "video_core/amdgpu/liverpool.h"
 #include "video_core/buffer_cache/buffer.h"
 #include "video_core/buffer_cache/buffer_cache.h"
+#include "video_core/buffer_cache/mem_trace.h"
 #include "video_core/perf_counters.h"
 #include "video_core/buffer_cache/memory_tracker.h"
 #include "video_core/buffer_cache/region_definitions.h"
@@ -145,9 +146,14 @@ void BufferCache::InvalidateMemory(VAddr device_addr, u64 size, bool assume_lock
             VideoCore::Perf::gpu_frame.load(std::memory_order_relaxed), device_addr, size,
             IsRegionGpuModified(device_addr, size) ? 1 : 0, Common::GetCurrentThreadName()));
     }
+    const u8 before = MemTrace::State(device_addr, size);
     memory_tracker->InvalidateRegion(device_addr, size, [this, device_addr, size, assume_locks] {
         ReadMemory(device_addr, size, true, assume_locks);
     });
+    if (MemTrace::Enabled()) {
+        MemTrace::Add({MemTrace::Kind::CpuMark, device_addr, size, 0, "cpu write fault",
+                       before != MemTrace::NoState && (before & 1) != 0, 0, before});
+    }
 }
 
 void BufferCache::ReadMemory(VAddr device_addr, u64 size, bool is_write, bool assume_locks) {
@@ -178,7 +184,12 @@ void BufferCache::ReadMemory(VAddr device_addr, u64 size, bool is_write, bool as
             std::max<VAddr>(window_start + WindowSize, device_addr + size), arena_end);
         DownloadMemory(arena, window_start, window_end - window_start);
         if (is_write) {
+            const u8 before = MemTrace::State(device_addr, size);
             memory_tracker->MarkRegionAsCpuModified(device_addr, size);
+            if (MemTrace::Enabled()) {
+                MemTrace::Add({MemTrace::Kind::CpuMark, device_addr, size, 0, "after write readback",
+                               false, 0, before});
+            }
         }
     };
     if (assume_locks) {
@@ -217,7 +228,12 @@ bool BufferCache::InlineData(VAddr address, const void* data, u32 num_bytes) {
     bool resident = true;
     resident_ranges.ForEachGap(first_block, last_block + 1, [&](u64, u64) { resident = false; });
     if (!resident) {
+        const u8 before = MemTrace::State(address, num_bytes);
         memory_tracker->MarkRegionAsCpuModified(address, num_bytes);
+        if (MemTrace::Enabled()) {
+            MemTrace::Add({MemTrace::Kind::CpuMark, address, num_bytes, 0, "write-data not resident",
+                           false, 0, before});
+        }
         if (VideoCore::Perf::draw_trace.load(std::memory_order_relaxed)) {
             VideoCore::Perf::DrawLog(fmt::format(
                 "inline f{} addr {:#x} size {} not-resident cpu-marked",
@@ -249,6 +265,7 @@ void BufferCache::DownloadMemory(const Buffer* arena, VAddr device_addr, u64 siz
     boost::container::small_vector<vk::BufferCopy, 1> copies;
     u64 total_size_bytes = 0;
     const VAddr arena_base = arena->cpu_addr;
+    const u8 window_before = MemTrace::State(device_addr, size);
     memory_tracker->ForEachDownloadRange<false>(device_addr, size, [&](u64 address, u64 size) {
         const auto add_download = [&](VAddr start, VAddr end) {
             const u64 new_offset = start - arena_base;
@@ -289,6 +306,10 @@ void BufferCache::DownloadMemory(const Buffer* arena, VAddr device_addr, u64 siz
         }
     }
     if (total_size_bytes == 0) {
+        if (MemTrace::Enabled()) {
+            MemTrace::Add({MemTrace::Kind::GpuUnmark, device_addr, size, 0,
+                           "nothing to copy, bits left as they were", false, 0, window_before});
+        }
         return;
     }
     const auto download = staging_pool.Request(total_size_bytes, VideoCore::MemoryType::HostCached);
@@ -406,8 +427,19 @@ void BufferCache::DownloadMemory(const Buffer* arena, VAddr device_addr, u64 siz
         auto* dst_addr = std::bit_cast<u8*>(arena_base + copy.srcOffset);
         memory->TryWriteBacking(dst_addr, download.mapped + (copy.dstOffset - download.offset),
                                 copy.size);
+        if (MemTrace::Enabled()) {
+            // extra: the graphics tick the copy waited for
+            MemTrace::Add({MemTrace::Kind::Readback, arena_base + copy.srcOffset, copy.size, 0,
+                           transfer_readbacks ? "transfer queue" : "graphics queue drain", true,
+                           transfer_readbacks ? max_tick : scheduler.CurrentTick()},
+                          download.mapped + (copy.dstOffset - download.offset));
+        }
     }
     memory_tracker->UnmarkRegionAsGpuModified(device_addr, size, false);
+    if (MemTrace::Enabled()) {
+        MemTrace::Add({MemTrace::Kind::GpuUnmark, device_addr, size, 0, "readback window", false, 0,
+                       window_before});
+    }
 }
 
 std::pair<const Buffer*, u64> BufferCache::ObtainBuffer(VAddr device_addr, u32 size,
@@ -459,10 +491,14 @@ std::pair<const Buffer*, u64> BufferCache::ObtainBuffer(VAddr device_addr, u32 s
     const u64 last_block = (device_addr + size - 1) >> block_shift;
     const auto* arena = GetArena(first_block, last_block);
     EnsureResident(arena, first_block, last_block);
+    const u8 before = is_written ? MemTrace::State(device_addr, size) : MemTrace::NoState;
     SynchronizeMemory(arena, device_addr, size, is_written, is_texel_buffer);
     if (is_written) {
         gpu_modified_ranges.Add(device_addr, size);
         NoteGpuWrite(device_addr, size);
+        if (MemTrace::Enabled()) {
+            MemTrace::Add({MemTrace::Kind::GpuWrite, device_addr, size, 0, "", true, 0, before});
+        }
     }
     return {arena, arena->Offset(device_addr)};
 }
@@ -623,8 +659,10 @@ bool BufferCache::SynchronizeMemory(const Buffer* arena, VAddr device_addr, u32 
                                     bool is_written, bool is_texel_buffer) {
     boost::container::small_vector<vk::BufferCopy, 4> copies;
     size_t total_size_bytes{};
+    boost::container::small_vector<u8, 4> states_before;
     memory_tracker->ForEachUploadRange(device_addr, size, is_written, [&](u64 addr, u64 size) {
         copies.emplace_back(total_size_bytes, addr, size);
+        states_before.push_back(MemTrace::State(addr, size));
         total_size_bytes += size;
         if (VideoCore::Perf::draw_trace.load(std::memory_order_relaxed)) {
             // nhlport trace: a host page copied over ranges the GPU wrote ("clobber")
@@ -639,7 +677,22 @@ bool BufferCache::SynchronizeMemory(const Buffer* arena, VAddr device_addr, u32 
     });
     if (!copies.empty()) {
         const auto staging = staging_pool.Request(total_size_bytes, MemoryType::HostUncached);
+        size_t index = 0;
         for (auto& copy : copies) {
+            const u8 before = states_before[index++];
+            if (MemTrace::Enabled()) {
+                bool over_gpu = false;
+                gpu_modified_ranges.ForEachInRange(copy.dstOffset, copy.size,
+                                                   [&](VAddr, VAddr) { over_gpu = true; });
+                // source: the range whose binding asked for the upload
+                MemTrace::Push({MemTrace::Kind::Upload, copy.dstOffset, copy.size, device_addr,
+                                is_written ? "for a write" : "for a read", over_gpu,
+                                u64(VkBuffer(arena->Handle())), before},
+                               copy.size <= MemTrace::MaxPayload ? copy.size : 0,
+                               [&](u8* dst, u64 offset, u64 bytes) {
+                                   memory->CopySparseMemory(copy.dstOffset + offset, dst, bytes);
+                               });
+            }
             memory->CopySparseMemory(copy.dstOffset, staging.mapped + copy.srcOffset, copy.size);
             copy.srcOffset += staging.offset;
             copy.dstOffset -= arena->cpu_addr;
@@ -648,7 +701,11 @@ bool BufferCache::SynchronizeMemory(const Buffer* arena, VAddr device_addr, u32 
         runtime.CopyBuffer(staging.buffer, arena, copies);
     }
     if (is_texel_buffer && !is_written) {
-        return SynchronizeMemoryFromImage(arena, device_addr, size);
+        const bool from_image = SynchronizeMemoryFromImage(arena, device_addr, size);
+        if (from_image && MemTrace::Enabled()) {
+            MemTrace::Add({MemTrace::Kind::FromImage, device_addr, size});
+        }
+        return from_image;
     }
     return false;
 }
@@ -802,7 +859,12 @@ u64 BufferCache::ReleaseIdleMemory(u64 min_idle_frames, bool wait) {
         }
         runtime.FillBuffer(bda_pagetable_buffer.get(), range.start * sizeof(vk::DeviceAddress),
                            (range.end - range.start) * sizeof(vk::DeviceAddress), 0u);
+        const u8 before = MemTrace::State(addr, size);
         memory_tracker->MarkRegionAsCpuModified(addr, size);
+        if (MemTrace::Enabled()) {
+            MemTrace::Add({MemTrace::Kind::CpuMark, addr, size, 0, "idle memory released", false, 0,
+                           before});
+        }
         resident_ranges.Remove(range.start, range.end);
         ++unbound;
     }

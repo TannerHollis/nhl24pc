@@ -137,6 +137,10 @@ public:
         return mapped_queues[curr_qid].cs_state;
     }
 
+    s32 CurrentQueue() const {
+        return curr_qid;
+    }
+
     struct AscQueueInfo {
         static constexpr size_t Pm4BufferSize = 1024;
         VAddr map_addr;

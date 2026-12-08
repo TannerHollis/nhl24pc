@@ -16,6 +16,7 @@
 #include "core/platform.h"
 #include "video_core/amdgpu/gpu_sampler.h"
 #include "video_core/amdgpu/liverpool.h"
+#include "video_core/buffer_cache/mem_trace.h"
 #include "video_core/amdgpu/pm4_cmds.h"
 #include "video_core/perf_counters.h"
 #include "video_core/renderdoc.h"
@@ -279,6 +280,12 @@ Liverpool::Task Liverpool::ProcessCeUpdate(std::span<const u32> ccb) {
             const auto* dump_const = reinterpret_cast<const PM4DumpConstRam*>(header);
             memcpy(dump_const->Address<void*>(),
                    cblock.constants_heap.data() + dump_const->Offset(), dump_const->Size());
+            if (VideoCore::MemTrace::Enabled()) {
+                VideoCore::MemTrace::Add({VideoCore::MemTrace::Kind::WriteData,
+                                          VAddr(dump_const->Address<void*>()), dump_const->Size(), 0,
+                                          "const ram dump"},
+                                         dump_const->Address<void*>());
+            }
             break;
         }
         case PM4ItOpcode::IncrementCeCounter: {
@@ -713,6 +720,9 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
                                                    cs_program);
                 }
                 if (!rasterizer || (cs_program.dispatch_initiator & 1) == 0) {
+                    if (rasterizer) {
+                        Vulkan::NoteQuietReturn("dispatch with initiator bit off", 0);
+                    }
                     break;
                 }
                 const auto cmd_address = reinterpret_cast<const void*>(header);
@@ -731,6 +741,9 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
                                                    cs_program);
                 }
                 if (!rasterizer || (cs_program.dispatch_initiator & 1) == 0) {
+                    if (rasterizer) {
+                        Vulkan::NoteQuietReturn("dispatch with initiator bit off", 0);
+                    }
                     break;
                 }
                 const auto cmd_address = reinterpret_cast<const void*>(header);
@@ -781,6 +794,12 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
                         u64* results = event->Address<u64*>();
                         for (s32 i = 0; i < num_counter_pairs; ++i, results += 2) {
                             *results = pixel_counter | OcclusionCounterValidMask;
+                            if (VideoCore::MemTrace::Enabled()) {
+                                VideoCore::MemTrace::Add({VideoCore::MemTrace::Kind::EventWrite,
+                                                          VAddr(results), sizeof(u64), 0,
+                                                          "occlusion count"},
+                                                         results);
+                            }
                         }
                         pixel_counter += OcclusionCounterStep;
                     }
@@ -795,6 +814,11 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
                 event_eos->SignalFence([](void* address, u64 data, u32 num_bytes) {
                     auto* memory = Core::Memory::Instance();
                     VideoCore::Perf::gpu_signals.fetch_add(1, std::memory_order_relaxed); ASSERT(memory->TryWriteBacking(address, &data, num_bytes));
+                    if (VideoCore::MemTrace::Enabled()) {
+                        VideoCore::MemTrace::Add({VideoCore::MemTrace::Kind::EventWrite,
+                                                  VAddr(address), num_bytes, 0, "end of pipe/shader"},
+                                                 &data);
+                    }
                 });
                 if (event_eos->command == PM4CmdEventWriteEos::Command::GdsStore) {
                     ASSERT(event_eos->size == 1);
@@ -802,6 +826,12 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
                         rasterizer->Finish();
                         const u32 value = rasterizer->ReadDataFromGds(event_eos->gds_index);
                         *event_eos->Address() = value;
+                        if (VideoCore::MemTrace::Enabled()) {
+                            VideoCore::MemTrace::Add({VideoCore::MemTrace::Kind::EventWrite,
+                                                      VAddr(event_eos->Address()), sizeof(u32),
+                                                      event_eos->gds_index, "eos gds store"},
+                                                     &value);
+                        }
                     }
                 }
                 break;
@@ -815,6 +845,11 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
                     [](void* address, u64 data, u32 num_bytes) {
                         auto* memory = Core::Memory::Instance();
                         VideoCore::Perf::gpu_signals.fetch_add(1, std::memory_order_relaxed); ASSERT(memory->TryWriteBacking(address, &data, num_bytes));
+                    if (VideoCore::MemTrace::Enabled()) {
+                        VideoCore::MemTrace::Add({VideoCore::MemTrace::Kind::EventWrite,
+                                                  VAddr(address), num_bytes, 0, "end of pipe/shader"},
+                                                 &data);
+                    }
                     },
                     [] { (VideoCore::Perf::gpu_signals.fetch_add(1, std::memory_order_relaxed), Platform::IrqC::Instance())->Signal(Platform::InterruptId::GfxEop); });
                 break;
@@ -1201,6 +1236,9 @@ Liverpool::Task Liverpool::ProcessCompute(std::span<const u32> acb, u32 vqid) {
                                                cs_program);
             }
             if (!rasterizer || (cs_program.dispatch_initiator & 1) == 0) {
+                if (rasterizer) {
+                    Vulkan::NoteQuietReturn("dispatch with initiator bit off", 0);
+                }
                 break;
             }
             const auto cmd_address = reinterpret_cast<const void*>(header);
@@ -1220,6 +1258,9 @@ Liverpool::Task Liverpool::ProcessCompute(std::span<const u32> acb, u32 vqid) {
                                                cs_program);
             }
             if (!rasterizer || (cs_program.dispatch_initiator & 1) == 0) {
+                if (rasterizer) {
+                    Vulkan::NoteQuietReturn("dispatch with initiator bit off", 0);
+                }
                 break;
             }
             const auto cmd_address = reinterpret_cast<const void*>(header);

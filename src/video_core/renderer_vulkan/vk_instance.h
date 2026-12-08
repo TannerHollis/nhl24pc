@@ -505,6 +505,9 @@ public:
     void SetCrashMarker(vk::CommandBuffer cmdbuf, const void* pipeline, bool compute,
                         std::array<u32, 4> args = {}) const;
 
+    /// nhlport: the number the next SetCrashMarker will use.
+    u64 NextCrashMarker() const;
+
     /// nhlport: body of ReportGpuFailure.
     void LogGpuFailure(const char* where, vk::Result result) const;
 

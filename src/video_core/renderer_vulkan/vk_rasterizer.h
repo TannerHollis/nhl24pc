@@ -7,6 +7,7 @@
 #include "common/shared_first_mutex.h"
 #include "video_core/buffer_cache/buffer_cache.h"
 #include "video_core/page_manager.h"
+#include "video_core/renderer_vulkan/vk_cs_probe.h"
 #include "video_core/renderer_vulkan/vk_pipeline_cache.h"
 #include "video_core/renderer_vulkan/vk_scheduler.h"
 #include "video_core/texture_cache/texture_cache.h"
@@ -23,6 +24,10 @@ namespace Vulkan {
 
 class GraphicsPipeline;
 class Runtime;
+
+/// nhlport diagnostic (NHLPORT_LOG_SKIPS=1): a draw or dispatch that returns early without a
+/// [skip] line.
+void NoteQuietReturn(const char* reason, u64 hash);
 
 class Rasterizer {
 public:
@@ -133,10 +138,22 @@ private:
     void WatchShaderBuffer(const Shader::Info& stage, u32 index, VAddr address, u64 size);
     void WatchIndirectArgs(u64 fs_hash, VAddr base, u32 offset, u64 size, VAddr count_address);
     void SyncGpuWrittenIndirectArgs(VAddr address, u64 size);
-    void ProbeIndirectArgs(u64 fs_hash, const VideoCore::Buffer* buffer, u64 offset, u64 size,
-                           const VideoCore::Buffer* count_buffer, u64 count_offset);
+    void ProbeIndirectArgs(u64 fs_hash, VAddr address, const VideoCore::Buffer* buffer, u64 offset,
+                           u64 size, const VideoCore::Buffer* count_buffer, u64 count_offset);
+    void DumpIndirectProbe(const std::vector<u64>& reached);
+    struct ProbeEntry {
+        u64 marker;
+        u64 fs_hash;
+        VAddr address;
+        u32 words;
+        bool has_count;
+        bool gpu_modified;
+        bool completed;
+    };
+    std::vector<ProbeEntry> args_probe_entries;
     std::unique_ptr<VideoCore::Buffer> args_probe;
     u32 args_probe_slot = 0;
+    CsProbe cs_probe;
     void BindBuffers(const Shader::Info& stage, Shader::Backend::Bindings& binding,
                      Shader::PushData& push_data);
     void BindTextures(const Shader::Info& stage, Shader::Backend::Bindings& binding);

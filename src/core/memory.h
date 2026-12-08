@@ -7,6 +7,7 @@
 #include <mutex>
 #include <string>
 #include <string_view>
+#include <vector>
 #include "common/enum.h"
 #include "common/shared_first_mutex.h"
 #include "common/singleton.h"
@@ -256,6 +257,10 @@ public:
 
     bool TryWriteBacking(void* address, const void* data, u64 size);
 
+    /// nhlport diagnostic: logs how the 4 KB pages of these addresses are mapped, the map calls that
+    /// covered them and every other address of the same backing, which is appended to addresses.
+    void DumpMappings(std::vector<VAddr>& addresses);
+
     void SetupMemoryRegions(u64 flexible_size, bool use_extended_mem1, bool use_extended_mem2);
 
     PAddr PoolExpand(PAddr search_start, PAddr search_end, u64 size, u64 alignment);
@@ -305,6 +310,8 @@ public:
     void InvalidateMemory(VAddr addr, u64 size) const;
 
 private:
+    std::string TraceArea(VAddr address);
+
     VMAHandle FindVMA(VAddr target) {
         return std::prev(vma_map.upper_bound(target));
     }

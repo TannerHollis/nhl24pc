@@ -3,6 +3,9 @@
 
 #pragma once
 
+#include <functional>
+#include <vector>
+
 #include <source_location>
 #include <fmt/format.h>
 
@@ -54,6 +57,10 @@ void SetObjectName(vk::Device device, const HandleType& handle, const char* form
 /// nhlport: logs VRAM use and, after a device loss, the driver's fault report and the last
 /// GPU checkpoints. Safe to call from any failure path; does nothing before device creation.
 void ReportGpuFailure(const char* where, vk::Result result);
+
+/// nhlport: extra state to log after a device loss. Gets the checkpoint markers the GPU reached.
+/// Runs on a dead device: it may only read host memory.
+void SetGpuFailureDump(std::function<void(const std::vector<u64>&)> dump);
 
 template <StringLiteral msg = "">
 static void Check(vk::Result r,

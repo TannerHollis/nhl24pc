@@ -12,6 +12,7 @@
 #include "core/libraries/kernel/orbis_error.h"
 #include "core/libraries/kernel/process.h"
 #include "core/memory.h"
+#include "video_core/buffer_cache/mem_trace.h"
 #include "video_core/renderer_vulkan/vk_rasterizer.h"
 
 namespace Core {
@@ -162,11 +163,96 @@ void MemoryManager::CopySparseMemory(VAddr virtual_addr, u8* dest, u64 size) {
     }
 }
 
+std::string MemoryManager::TraceArea(VAddr address) {
+    const auto& vma = FindVMA(address)->second;
+    return fmt::format("type {} prot {:#x} area {:#x}+{:#x}", u32(vma.type), u32(vma.prot),
+                       vma.base, vma.size);
+}
+
+void MemoryManager::DumpMappings(std::vector<VAddr>& addresses) {
+    namespace MemTrace = VideoCore::MemTrace;
+    constexpr u64 PageSize = 0x1000;
+    std::shared_lock lk{mutex};
+    const std::vector<VAddr> asked = addresses;
+    std::vector<VAddr> pages_done;
+    for (const VAddr address : asked) {
+        const VAddr page = address & ~(PageSize - 1);
+        if (std::ranges::find(pages_done, page) != pages_done.end() ||
+            !IsValidMapping(page, PageSize)) {
+            continue;
+        }
+        pages_done.push_back(page);
+        u64 phys = MemTrace::NoPhys;
+        const auto& vma = FindVMA(page)->second;
+        if (HasPhysicalBacking(vma) && !vma.phys_areas.empty()) {
+            const u64 offset = page - vma.base;
+            const auto area = std::prev(vma.phys_areas.upper_bound(offset));
+            phys = area->second.base + offset - area->first;
+        }
+        LOG_CRITICAL(Render,
+                     "[mem-map] page {:#x}: {} phys {:#x}, host protect {:#x}, tracker {}", page,
+                     TraceArea(page), phys, MemTrace::HostProtection(page),
+                     MemTrace::StateText(MemTrace::State(page, PageSize)));
+        u32 aliases = 0;
+        for (const auto& [base, other] : vma_map) {
+            if (phys == MemTrace::NoPhys || !HasPhysicalBacking(other)) {
+                continue;
+            }
+            for (const auto& [offset, area] : other.phys_areas) {
+                if (phys < area.base || phys >= area.base + area.size) {
+                    continue;
+                }
+                const VAddr alias = base + offset + (phys - area.base);
+                if (alias == page) {
+                    continue;
+                }
+                ++aliases;
+                LOG_CRITICAL(Render,
+                             "[mem-map] page {:#x} also mapped at {:#x} (prot {:#x}), host protect "
+                             "{:#x}, tracker {}",
+                             page, alias, u32(other.prot), MemTrace::HostProtection(alias),
+                             MemTrace::StateText(MemTrace::State(alias, PageSize)));
+                addresses.push_back(alias + (address - page));
+            }
+        }
+        MemTrace::MapLog& log = MemTrace::GetMapLog();
+        std::scoped_lock log_lk{log.mutex};
+        u32 shown = 0;
+        for (const auto& event : log.events) {
+            const bool by_address =
+                event.address < page + PageSize && page < event.address + event.size;
+            const bool by_phys = phys != MemTrace::NoPhys && event.phys != MemTrace::NoPhys &&
+                                 event.phys < phys + PageSize && phys < event.phys + event.size;
+            if (!by_address && !by_phys) {
+                continue;
+            }
+            ++shown;
+            LOG_CRITICAL(Render,
+                         "[mem-map] page {:#x}: ring #{} marker {} tick {} {} {:#x}+{:#x} phys {:#x} "
+                         "new prot {:#x}, was {}, tracker at call {}{}",
+                         page, event.seq, event.marker, event.tick, event.op, event.address,
+                         event.size, event.phys, event.new_prot, event.old,
+                         MemTrace::StateText(event.pages),
+                         by_address ? "" : " (same backing, other address)");
+        }
+        LOG_CRITICAL(Render, "[mem-map] page {:#x}: {} aliases, {} of {} map calls cover it", page,
+                     aliases, shown, log.events.size());
+    }
+}
+
 bool MemoryManager::TryWriteBacking(void* address, const void* data, u64 size) {
     const VAddr virtual_addr = std::bit_cast<VAddr>(address);
     std::shared_lock lk{mutex};
     ASSERT_MSG(IsValidMapping(virtual_addr, size), "Attempted to access invalid address {:#x}",
                virtual_addr);
+
+    namespace MemTrace = VideoCore::MemTrace;
+    if (MemTrace::Enabled()) {
+        // Written through the backing view: no write fault, whatever the page's protection.
+        MemTrace::Add({MemTrace::Kind::BackingWrite, virtual_addr, size, 0, "", false, 0,
+                       MemTrace::State(virtual_addr, size)},
+                      size <= 4096 ? data : nullptr);
+    }
 
     std::vector<VirtualMemoryArea> vmas_to_write;
     auto current_vma = FindVMA(virtual_addr);
@@ -466,6 +552,10 @@ s32 MemoryManager::PoolCommit(VAddr virtual_addr, u64 size, MemoryProt prot, s32
     // Merge this VMA with similar nearby areas
     MergeAdjacent(vma_map, new_vma_handle);
 
+    if (VideoCore::MemTrace::Enabled()) {
+        VideoCore::MemTrace::AddMapping("pool-commit", mapped_addr, size,
+                                        VideoCore::MemTrace::NoPhys, u32(prot), "pool reserved");
+    }
     lk2.unlock();
     if (IsValidGpuMapping(mapped_addr, size)) {
         rasterizer->MapMemory(mapped_addr, size);
@@ -592,6 +682,8 @@ s32 MemoryManager::MapMemory(void** out_addr, VAddr virtual_addr, u64 size, Memo
     // Acquire writer lock.
     std::unique_lock lk2{mutex};
 
+    const auto old_area =
+        VideoCore::MemTrace::Enabled() ? TraceArea(virtual_addr) : std::string{};
     // Create VMA representing this mapping.
     auto new_vma_handle = CreateArea(virtual_addr, size, prot, flags, type, name, alignment);
     auto& new_vma = new_vma_handle->second;
@@ -680,6 +772,10 @@ s32 MemoryManager::MapMemory(void** out_addr, VAddr virtual_addr, u64 size, Memo
     }
 
     *out_addr = std::bit_cast<void*>(mapped_addr);
+    if (VideoCore::MemTrace::Enabled()) {
+        VideoCore::MemTrace::AddMapping("map", mapped_addr, size, u64(phys_addr), u32(prot),
+                                        old_area);
+    }
     if (type != VMAType::Reserved && type != VMAType::PoolReserved) {
         // Flexible address space mappings were performed while finding direct memory areas.
         if (type != VMAType::Flexible) {
@@ -783,6 +879,10 @@ s32 MemoryManager::MapFile(void** out_addr, VAddr virtual_addr, u64 size, Memory
 
     // Update VMA map and map to address space.
     auto new_vma_handle = CreateArea(virtual_addr, size, prot, flags, VMAType::File, "anon", 0);
+    if (VideoCore::MemTrace::Enabled()) {
+        VideoCore::MemTrace::AddMapping("map-file", new_vma_handle->second.base, size,
+                                        VideoCore::MemTrace::NoPhys, u32(prot), "");
+    }
 
     auto& new_vma = new_vma_handle->second;
     new_vma.fd = fd;
@@ -848,6 +948,10 @@ s32 MemoryManager::PoolDecommit(VAddr virtual_addr, u64 size) {
 
     // Aquire writer mutex
     std::scoped_lock lk2{mutex};
+    if (VideoCore::MemTrace::Enabled()) {
+        VideoCore::MemTrace::AddMapping("pool-decommit", virtual_addr, size,
+                                        VideoCore::MemTrace::NoPhys, 0, TraceArea(virtual_addr));
+    }
 
     // Loop through all vmas in the area, unmap them.
     u64 remaining_size = size;
@@ -934,6 +1038,10 @@ s32 MemoryManager::UnmapMemory(VAddr virtual_addr, u64 size) {
 
     // Acquire writer lock.
     std::scoped_lock lk2{mutex};
+    if (VideoCore::MemTrace::Enabled()) {
+        VideoCore::MemTrace::AddMapping("unmap", virtual_addr, size, VideoCore::MemTrace::NoPhys, 0,
+                                        TraceArea(virtual_addr));
+    }
     return UnmapMemoryImpl(virtual_addr, size);
 }
 
@@ -1107,6 +1215,13 @@ s64 MemoryManager::ProtectBytes(VAddr addr, VirtualMemoryArea& vma_base, u64 siz
         // On PS4, protections change vma_map, but don't apply.
         // Return early to avoid protecting memory that isn't mapped in address space.
         return adjusted_size;
+    }
+
+    if (VideoCore::MemTrace::Enabled()) {
+        VideoCore::MemTrace::AddMapping(
+            new_prot != old_prot ? "protect (applied to host)" : "protect (unchanged, host untouched)",
+            addr, adjusted_size, VideoCore::MemTrace::NoPhys, u32(prot),
+            fmt::format("prot {:#x}", u32(old_prot)));
     }
 
     // Perform address-space memory protections if needed.

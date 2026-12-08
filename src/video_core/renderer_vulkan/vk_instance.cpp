@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <array>
+#include <mutex>
 #include <atomic>
 #include <cstdlib>
 #include <optional>
@@ -221,6 +222,7 @@ struct CrashMarker {
 };
 std::array<CrashMarker, 16384> crash_markers{};
 std::atomic<u64> crash_marker_seq{0};
+std::function<void(const std::vector<u64>&)> failure_dump;
 
 std::string DescribeCrashMarker(u64 seq) {
     const CrashMarker marker = crash_markers[seq % crash_markers.size()];
@@ -248,10 +250,20 @@ std::string DescribeCrashMarker(u64 seq) {
 } // Anonymous namespace
 
 void ReportGpuFailure(const char* where, vk::Result result) {
-    static std::atomic_flag reported = ATOMIC_FLAG_INIT;
-    if (failure_instance && !reported.test_and_set()) {
-        failure_instance->LogGpuFailure(where, result);
+    // A second thread that hits the dead device waits here, so its assert cannot end the process
+    // while the first report is still being written.
+    static std::once_flag reported;
+    if (failure_instance) {
+        std::call_once(reported, [&] { failure_instance->LogGpuFailure(where, result); });
     }
+}
+
+void SetGpuFailureDump(std::function<void(const std::vector<u64>&)> dump) {
+    failure_dump = std::move(dump);
+}
+
+u64 Instance::NextCrashMarker() const {
+    return crash_marker_seq.load(std::memory_order_relaxed) + 1;
 }
 
 void Instance::SetCrashMarker(vk::CommandBuffer cmdbuf, const void* pipeline, bool compute,
@@ -273,6 +285,7 @@ void Instance::LogGpuFailure(const char* where, vk::Result result) const {
         return;
     }
     const VkDevice dev = static_cast<VkDevice>(*device);
+    std::vector<u64> reached;
     if (nv_checkpoints) {
         const VkQueue queue = static_cast<VkQueue>(graphics_queue);
         u32 count = 0;
@@ -283,6 +296,7 @@ void Instance::LogGpuFailure(const char* where, vk::Result result) const {
                      crash_marker_seq.load());
         for (u32 i = 0; i < count; ++i) {
             const u64 seq = reinterpret_cast<u64>(data[i].pCheckpointMarker);
+            reached.push_back(seq);
             LOG_CRITICAL(Render_Vulkan, "[gpu-failure] stage {} reached marker {}: {}",
                          vk::to_string(vk::PipelineStageFlagBits(data[i].stage)), seq,
                          DescribeCrashMarker(seq));
@@ -310,6 +324,9 @@ void Instance::LogGpuFailure(const char* where, vk::Result result) const {
                          vendor[i].description, vendor[i].vendorFaultCode,
                          vendor[i].vendorFaultData);
         }
+    }
+    if (failure_dump) {
+        failure_dump(reached);
     }
 }
 

@@ -16,6 +16,9 @@
 #include "video_core/renderer_vulkan/liverpool_to_vk.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
 #include "video_core/renderer_vulkan/vk_pipeline_cache.h"
+#include <algorithm>
+#include <map>
+#include <mutex>
 #include <array>
 #include <atomic>
 #include <cstring>
@@ -26,6 +29,7 @@
 #include <fmt/ranges.h>
 #include "video_core/perf_counters.h"
 #include "video_core/renderer_vulkan/vk_rasterizer.h"
+#include "video_core/buffer_cache/mem_trace.h"
 #include "video_core/renderer_vulkan/vk_runtime.h"
 #include "video_core/renderer_vulkan/vk_scheduler.h"
 #include "video_core/renderer_vulkan/vk_shader_hle.h"
@@ -45,6 +49,22 @@ void NoteSkippedWork(const char* what, u64 hash) {
 }
 } // namespace
 
+void NoteQuietReturn(const char* reason, u64 hash) {
+    static const bool enabled = [] {
+        const char* env = std::getenv("NHLPORT_LOG_SKIPS");
+        return env && *env == '1';
+    }();
+    if (!enabled) {
+        return;
+    }
+    static std::mutex mutex;
+    static std::map<std::pair<const char*, u64>, u64> counts;
+    std::scoped_lock lock{mutex};
+    const u64 n = ++counts[{reason, hash}];
+    if (n <= 3 || n % 5000 == 0) {
+        LOG_WARNING(Render, "[quiet] {} #{} (shader {:#x})", reason, n, hash);
+    }
+}
 
 static Shader::PushData MakeUserData(const AmdGpu::Regs& regs) {
     // TODO(roamic): Add support for multiple viewports and geometry shaders when ViewportIndex
@@ -70,6 +90,19 @@ Rasterizer::Rasterizer(const Instance& instance_, Scheduler& scheduler_, Runtime
         liverpool->BindRasterizer(this);
     }
     memory->SetRasterizer(this);
+    if (VideoCore::MemTrace::Enabled()) {
+        VideoCore::MemTrace::clock = [this](u64& marker, u64& tick) {
+            marker = instance.NextCrashMarker();
+            tick = scheduler.CurrentTick();
+        };
+        VideoCore::MemTrace::page_state = [this](VAddr address, u64 size) -> u8 {
+            if (size == 0 || !memory->IsValidGpuMapping(address, size)) {
+                return VideoCore::MemTrace::NoState;
+            }
+            return u8(buffer_cache.IsRegionGpuModified(address, size)) |
+                   u8(buffer_cache.IsRegionCpuModified(address, size) << 1);
+        };
+    }
 
     scheduler.SetSubmitCallback([this](Vulkan::SubmitInfo& info) {
         runtime.FlushBarriers();
@@ -151,6 +184,7 @@ bool Rasterizer::FilterDraw() {
     const auto& regs = liverpool->regs;
     if (regs.color_control.mode == AmdGpu::ColorControl::OperationMode::EliminateFastClear) {
         // Clears the render target if FCE is launched before any draws
+        NoteQuietReturn("draw replaced by fast-clear eliminate", 0);
         EliminateFastClear();
         return false;
     }
@@ -158,17 +192,20 @@ bool Rasterizer::FilterDraw() {
         // TODO: check for a valid MRT1 to promote the draw to the resolve pass.
         LOG_TRACE(Render_Vulkan, "FMask decompression pass skipped");
         ScopedMarkerInsert("FmaskDecompress");
+        NoteQuietReturn("draw replaced by FMask decompress", 0);
         EliminateFastClear();
         return false;
     }
     if (regs.color_control.mode == AmdGpu::ColorControl::OperationMode::Resolve) {
         LOG_TRACE(Render_Vulkan, "Resolve pass");
+        NoteQuietReturn("draw replaced by resolve", 0);
         Resolve();
         return false;
     }
     if (regs.primitive_type == AmdGpu::PrimitiveType::None) {
         LOG_TRACE(Render_Vulkan, "Primitive type 'None' skipped");
         ScopedMarkerInsert("PrimitiveTypeNone");
+        NoteQuietReturn("draw with primitive type none", 0);
         return false;
     }
 
@@ -188,6 +225,7 @@ bool Rasterizer::FilterDraw() {
         // do a copy from one depth-stencil surface to another, without a pixel shader.
         // We need to detect this case and perform the copy, otherwise it will have no effect.
         LOG_TRACE(Render_Vulkan, "Performing depth-stencil override copy");
+        NoteQuietReturn("draw replaced by depth-stencil copy", 0);
         DepthStencilCopy(depth_copy, stencil_copy);
         return false;
     }
@@ -434,8 +472,8 @@ void Rasterizer::DrawIndirect(bool is_indexed, VAddr arg_address, u32 offset, u3
     if (count_address != 0) {
         SyncGpuWrittenIndirectArgs(count_address, 4);
     }
-    ProbeIndirectArgs(pipeline->GetStage(Shader::SwStage::Fragment).pgm_hash, buffer, base, size,
-                      count_address != 0 ? count_buffer : nullptr,
+    ProbeIndirectArgs(pipeline->GetStage(Shader::SwStage::Fragment).pgm_hash, arg_address + offset,
+                      buffer, base, size, count_address != 0 ? count_buffer : nullptr,
                       count_address != 0 ? count_offset : 0);
 
     pipeline->BindResources(set_writes, push_data);
@@ -499,6 +537,7 @@ void Rasterizer::DispatchDirect() {
     last_dispatch_hash = cs.pgm_hash;
     if (ExecuteShaderHLE(cs, liverpool->regs, cs_program, *this)) {
         Diag::C::cs_hle.fetch_add(1, std::memory_order_relaxed);
+        NoteQuietReturn("dispatch replaced by shader HLE", cs.pgm_hash);
         return;
     }
 
@@ -519,7 +558,16 @@ void Rasterizer::DispatchDirect() {
     cmdbuf.bindPipeline(vk::PipelineBindPoint::eCompute, pipeline->Handle());
     instance.SetCrashMarker(cmdbuf, pipeline, true,
                             {cs_program.dim_x, cs_program.dim_y, cs_program.dim_z, 0u});
+    const bool probed = CsProbe::Watched() != 0 && cs.pgm_hash == CsProbe::Watched();
+    if (probed) {
+        cs_probe.Before(instance, scheduler,
+                        {cs_program.dim_x, cs_program.dim_y, cs_program.dim_z}, 0,
+                        liverpool->CurrentQueue(), cs.flattened_ud_buf, cs_program.user_data);
+    }
     cmdbuf.dispatch(cs_program.dim_x, cs_program.dim_y, cs_program.dim_z);
+    if (probed) {
+        cs_probe.After(scheduler);
+    }
     DebugState.IncDispatch();
 
     if (VideoCore::Perf::draw_trace.load(std::memory_order_relaxed)) {
@@ -575,7 +623,19 @@ void Rasterizer::DispatchIndirect(VAddr address, u32 offset, u32 size) {
     const auto cmdbuf = scheduler.CommandBuffer();
     cmdbuf.bindPipeline(vk::PipelineBindPoint::eCompute, pipeline->Handle());
     instance.SetCrashMarker(cmdbuf, pipeline, true, {0u, 0u, 0u, 1u});
+    const auto& cs = pipeline->GetStage(Shader::SwStage::Compute);
+    const bool probed = CsProbe::Watched() != 0 && cs.pgm_hash == CsProbe::Watched();
+    if (probed) {
+        // The group counts are recorded like one more bound buffer.
+        cs_probe.Bound({address + offset, size, false,
+                        buffer_cache.IsRegionGpuModified(address + offset, size), buffer, base});
+        cs_probe.Before(instance, scheduler, {0, 0, 0}, address + offset, liverpool->CurrentQueue(),
+                        cs.flattened_ud_buf, cs_program.user_data);
+    }
     cmdbuf.dispatchIndirect(buffer->Handle(), base);
+    if (probed) {
+        cs_probe.After(scheduler);
+    }
     DebugState.IncDispatch();
 
     if (VideoCore::Perf::draw_trace.load(std::memory_order_relaxed)) {
@@ -633,14 +693,20 @@ bool Rasterizer::BindResources(const Pipeline* pipeline) {
         // diagnostic log; they are intentional, not failures.
         if (IsComputeImageCopy(pipeline)) {
             Diag::C::cs_image_copy.fetch_add(1, std::memory_order_relaxed);
+            NoteQuietReturn("dispatch replaced by image copy",
+                            pipeline->GetStage(Shader::SwStage::Compute).pgm_hash);
             return false;
         }
         if (IsComputeMetaClear(pipeline)) {
             Diag::C::cs_meta_clear.fetch_add(1, std::memory_order_relaxed);
+            NoteQuietReturn("dispatch replaced by meta clear",
+                            pipeline->GetStage(Shader::SwStage::Compute).pgm_hash);
             return false;
         }
         if (IsComputeImageClear(pipeline)) {
             Diag::C::cs_image_clear.fetch_add(1, std::memory_order_relaxed);
+            NoteQuietReturn("dispatch replaced by image clear",
+                            pipeline->GetStage(Shader::SwStage::Compute).pgm_hash);
             return false;
         }
     }
@@ -1415,8 +1481,14 @@ void Rasterizer::SyncGpuWrittenIndirectArgs(VAddr address, u64 size) {
 // nhlport diagnostic: NHLPORT_PROBE_INDIRECT=1 copies every indirect draw's arguments, as the GPU
 // sees them right before the draw, into a host-readable ring and logs huge counts once the
 // submission has finished (also the first draws of the NHLPORT_WATCH_SHADER fragment shader).
-void Rasterizer::ProbeIndirectArgs(u64 fs_hash, const VideoCore::Buffer* buffer, u64 offset,
-                                   u64 size, const VideoCore::Buffer* count_buffer,
+namespace {
+constexpr u64 ProbeSlotSize = 32;
+constexpr u32 ProbeSlotCount = 8192;
+constexpr u32 ProbeNotCopied = 0xdeadbeef;
+} // namespace
+
+void Rasterizer::ProbeIndirectArgs(u64 fs_hash, VAddr address, const VideoCore::Buffer* buffer,
+                                   u64 offset, u64 size, const VideoCore::Buffer* count_buffer,
                                    u64 count_offset) {
     static const bool enabled = [] {
         const char* env = std::getenv("NHLPORT_PROBE_INDIRECT");
@@ -1429,15 +1501,30 @@ void Rasterizer::ProbeIndirectArgs(u64 fs_hash, const VideoCore::Buffer* buffer,
     if (!enabled) {
         return;
     }
-    constexpr u64 SlotSize = 32;
-    constexpr u32 SlotCount = 8192;
+    constexpr u64 SlotSize = ProbeSlotSize;
     if (!args_probe) {
-        args_probe = std::make_unique<VideoCore::Buffer>(instance, 0, SlotSize * SlotCount,
+        args_probe = std::make_unique<VideoCore::Buffer>(instance, 0, SlotSize * ProbeSlotCount,
                                                          VideoCore::MemoryType::HostCached,
                                                          "indirect args probe");
+        args_probe_entries.resize(ProbeSlotCount);
+        SetGpuFailureDump(
+            [this](const std::vector<u64>& reached) { DumpIndirectProbe(reached); });
     }
-    const u32 slot = args_probe_slot++ % SlotCount;
+    const u32 slot = args_probe_slot++ % ProbeSlotCount;
     const u64 bytes = std::min<u64>(size, count_buffer ? SlotSize - 4 : SlotSize);
+    // Pre-filled so the dump can tell a copy the GPU never ran from real arguments.
+    std::array<u32, SlotSize / 4> unset;
+    unset.fill(ProbeNotCopied);
+    std::memcpy(args_probe->mapped_data.data() + slot * SlotSize, unset.data(), SlotSize);
+    args_probe->Flush(slot * SlotSize, SlotSize);
+    const u64 marker = instance.NextCrashMarker();
+    args_probe_entries[slot] = {marker,
+                                fs_hash,
+                                address,
+                                u32(bytes / 4),
+                                count_buffer != nullptr,
+                                buffer_cache.IsRegionGpuModified(address, size),
+                                false};
     scheduler.EndRendering();
     const auto cmdbuf = scheduler.CommandBuffer();
     const vk::MemoryBarrier2 before = {
@@ -1465,7 +1552,10 @@ void Rasterizer::ProbeIndirectArgs(u64 fs_hash, const VideoCore::Buffer* buffer,
     static std::atomic<u32> watched_logged{0};
     const bool log_always = watched != 0 && fs_hash == watched && watched_logged < 60;
     const bool has_count = count_buffer != nullptr;
-    scheduler.DeferOperation([this, slot, bytes, fs_hash, log_always, has_count] {
+    scheduler.DeferOperation([this, slot, bytes, fs_hash, log_always, has_count, marker] {
+        if (args_probe_entries[slot].marker == marker) {
+            args_probe_entries[slot].completed = true;
+        }
         args_probe->Invalidate(slot * SlotSize, SlotSize);
         std::array<u32, SlotSize / 4> words{};
         std::memcpy(words.data(), args_probe->mapped_data.data() + slot * SlotSize, SlotSize);
@@ -1482,6 +1572,73 @@ void Rasterizer::ProbeIndirectArgs(u64 fs_hash, const VideoCore::Buffer* buffer,
                     has_count ? fmt::format("{:#x}", count) : std::string("-"),
                     huge ? " HUGE" : "");
     });
+}
+
+// The newest entries, those around a checkpoint the GPU reached, and any with huge counts.
+void Rasterizer::DumpIndirectProbe(const std::vector<u64>& reached) {
+    const u32 held = std::min(args_probe_slot, ProbeSlotCount);
+    args_probe->Invalidate(0, ProbeSlotSize * ProbeSlotCount);
+    LOG_CRITICAL(Render, "[probe-dump] {} indirect draws recorded, {} held, next marker {}",
+                 args_probe_slot, held, instance.NextCrashMarker());
+    u32 huge_lines = 0;
+    std::optional<ProbeEntry> hung;
+    std::optional<ProbeEntry> good;
+    std::optional<ProbeEntry> last_good;
+    for (u32 age = held; age-- > 0;) {
+        const u32 slot = (args_probe_slot - 1 - age) % ProbeSlotCount;
+        const ProbeEntry& entry = args_probe_entries[slot];
+        std::array<u32, ProbeSlotSize / 4> words{};
+        std::memcpy(words.data(), args_probe->mapped_data.data() + slot * ProbeSlotSize,
+                    ProbeSlotSize);
+        const bool not_copied = words[0] == ProbeNotCopied && words[1] == ProbeNotCopied;
+        const u32 count = entry.has_count ? words.back() : 0;
+        const bool huge =
+            !not_copied && (words[0] > 0x100000 || words[1] > 0x100000 || count > 0x10000);
+        const bool at_checkpoint = std::ranges::find(reached, entry.marker) != reached.end();
+        const bool near_checkpoint = std::ranges::any_of(reached, [&](u64 seq) {
+            return entry.marker + 64 >= seq && entry.marker <= seq + 64;
+        });
+        if (!hung && at_checkpoint && !not_copied) {
+            hung = entry;
+            good = last_good;
+        }
+        if (!huge && !not_copied && words[0] == 4) {
+            last_good = entry;
+        }
+        if (age >= 48 && !near_checkpoint && !(huge && huge_lines++ < 64)) {
+            continue;
+        }
+        LOG_CRITICAL(Render,
+                     "[probe-dump] marker {} fs {:#x} args at {:#x} gpu-modified {} {}: {:08x} "
+                     "count {}{}{}{}",
+                     entry.marker, entry.fs_hash, entry.address, entry.gpu_modified,
+                     entry.completed ? "completed" : "pending",
+                     fmt::join(words.begin(), words.begin() + entry.words, " "),
+                     entry.has_count ? fmt::format("{:#x}", count) : std::string("-"),
+                     huge ? " HUGE" : "", not_copied ? " NOT-COPIED" : "",
+                     at_checkpoint ? " AT-CHECKPOINT" : "");
+    }
+    if (VideoCore::MemTrace::Enabled()) {
+        if (hung) {
+            VideoCore::MemTrace::Dump("hung", hung->address);
+        }
+        if (good) {
+            VideoCore::MemTrace::Dump("good", good->address);
+        }
+    }
+    if (CsProbe::Watched() != 0) {
+        std::vector<VAddr> inputs;
+        if (hung) {
+            cs_probe.Dump("hung", hung->address, inputs);
+        }
+        if (good) {
+            cs_probe.Dump("good", good->address, inputs);
+        }
+        if (VideoCore::MemTrace::Enabled()) {
+            memory->DumpMappings(inputs);
+            VideoCore::MemTrace::DumpPages(std::move(inputs));
+        }
+    }
 }
 
 // nhlport diagnostic: with NHLPORT_WATCH_SHADER set, indirect draws whose fragment shader is the
@@ -1587,8 +1744,35 @@ void Rasterizer::BindBuffers(const Shader::Info& stage, Shader::Backend::Binding
                               vsharp.GetSize(), size, stage.pgm_hash);
                 }
                 WatchShaderBuffer(stage, binding.buffer, vsharp.base_address, size);
+                VideoCore::MemTrace::current_shader = stage.pgm_hash;
+                const bool watched_input = CsProbe::Watched() != 0 &&
+                                           stage.pgm_hash == CsProbe::Watched() &&
+                                           !desc.is_written && VideoCore::MemTrace::Enabled();
+                const u64 head = std::min<u64>(size, CsProbe::HeadBytes);
+                const u8 pages_before = watched_input
+                                            ? VideoCore::MemTrace::State(vsharp.base_address, head)
+                                            : VideoCore::MemTrace::NoState;
                 const auto [buffer, offset] = buffer_cache.ObtainBuffer(
                     vsharp.base_address, size, desc.is_written, desc.is_formatted);
+                if (watched_input) {
+                    const bool streamed = buffer == &buffer_cache.GetStreamBuffer();
+                    VideoCore::MemTrace::Push(
+                        {VideoCore::MemTrace::Kind::InputBind, vsharp.base_address, head,
+                         u64(VkBuffer(buffer->Handle())),
+                         streamed ? "bound a stream copy of guest memory"
+                                  : "bound the device buffer",
+                         false, VideoCore::MemTrace::HostProtection(vsharp.base_address),
+                         pages_before},
+                        head, [&](u8* dst, u64 at, u64 bytes) {
+                            memory->CopySparseMemory(vsharp.base_address + at, dst, bytes);
+                        });
+                }
+                VideoCore::MemTrace::current_shader = 0;
+                if (CsProbe::Watched() != 0 && stage.pgm_hash == CsProbe::Watched()) {
+                    cs_probe.Bound({vsharp.base_address, u32(size), desc.is_written,
+                                    buffer_cache.IsRegionGpuModified(vsharp.base_address, size),
+                                    buffer, offset});
+                }
                 const u64 offset_aligned = Common::AlignDown(offset, alignment);
                 const u64 adjust = offset - offset_aligned;
                 if (adjust % 4 != 0) {
@@ -1968,6 +2152,18 @@ void Rasterizer::DepthStencilCopy(bool is_depth, bool is_stencil) {
 void Rasterizer::FillBuffer(VAddr address, u32 num_bytes, u32 value, bool is_gds) {
     ASSERT_MSG(address % 4 == 0 && num_bytes % 4 == 0,
                "FillBuffer address and size must be a multiple of 4 bytes");
+    if (!is_gds && VideoCore::MemTrace::Enabled()) {
+        const bool gpu = buffer_cache.IsRegionGpuModified(address, num_bytes);
+        const VideoCore::MemTrace::Record record{VideoCore::MemTrace::Kind::Fill, address, num_bytes,
+                                                 0, gpu ? "gpu fill" : "cpu fill", gpu, value};
+        VideoCore::MemTrace::Push(record,
+                                  num_bytes <= VideoCore::MemTrace::MaxPayload ? num_bytes : 0,
+                                  [value](u8* dst, u64 offset, u64 bytes) {
+                                      for (u64 i = 0; i < bytes; ++i) {
+                                          dst[i] = u8(value >> (((offset + i) % 4) * 8));
+                                      }
+                                  });
+    }
     if (!is_gds) {
         const bool meta_hit = texture_cache.ClearMeta(address);
         if (meta_hit && VideoCore::Perf::draw_trace.load(std::memory_order_relaxed)) {
@@ -1998,6 +2194,14 @@ void Rasterizer::FillBuffer(VAddr address, u32 num_bytes, u32 value, bool is_gds
 
 void Rasterizer::InlineData(VAddr address, const void* data, u32 num_bytes) {
     VideoCore::Perf::gpu_signals.fetch_add(1, std::memory_order_relaxed);
+    if (VideoCore::MemTrace::Enabled()) {
+        // extra: the PM4 opcode (WRITE_DATA or RELEASE_MEM)
+        VideoCore::MemTrace::Add({VideoCore::MemTrace::Kind::WriteData, address, num_bytes, 0, "",
+                                  memory->IsValidGpuMapping(address, num_bytes) &&
+                                      buffer_cache.IsRegionGpuModified(address, num_bytes),
+                                  u64(VideoCore::Perf::current_pm4)},
+                                 data);
+    }
     // nhlport: WRITE_DATA (fences, counters) used to be a plain store through the protected
     // guest view. NHL 24 keeps those labels in pages that also hold GPU-written buffers, so each
     // store faulted and forced a full GPU drain to read the page back (1.7-3 per frame). Write
@@ -2030,8 +2234,21 @@ void Rasterizer::CopyBuffer(VAddr dst, VAddr src, u32 num_bytes, bool dst_gds, b
             // Both buffers were not transferred to GPU yet. Can safely copy in host memory.
             VideoCore::Perf::gpu_signals.fetch_add(1, std::memory_order_relaxed);
             std::memcpy(std::bit_cast<void*>(dst), std::bit_cast<void*>(src), num_bytes);
+            if (VideoCore::MemTrace::Enabled()) {
+                VideoCore::MemTrace::Add(
+                    {VideoCore::MemTrace::Kind::CopyHost, dst, num_bytes, src},
+                    std::bit_cast<const void*>(dst));
+            }
             return;
         }
+    }
+    if (!dst_gds && VideoCore::MemTrace::Enabled()) {
+        // For GDS sources the bytes are the CPU view while recording, not what the GPU copies.
+        VideoCore::MemTrace::Add(
+            {src_gds ? VideoCore::MemTrace::Kind::GdsToMem : VideoCore::MemTrace::Kind::CopyGpu, dst,
+             num_bytes, src, src_gds ? "gds cpu view" : "",
+             buffer_cache.IsRegionGpuModified(dst, num_bytes)},
+            src_gds ? buffer_cache.GetGdsBuffer()->mapped_data.data() + src : nullptr);
     }
     VideoCore::Perf::inval_source = "copy-buffer";
     texture_cache.InvalidateMemoryFromGPU(dst, num_bytes);
