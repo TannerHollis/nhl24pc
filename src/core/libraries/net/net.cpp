@@ -501,6 +501,36 @@ constexpr T ToBigEndian(T value) {
     }
 }
 
+// Trace mode: streams connected to the stand-in's Blaze port. Every send on them is written to
+// the trace with the sending thread and the first bytes, so a frame sent twice or two threads
+// writing one stream show up in the log.
+std::mutex g_blaze_streams_mutex;
+std::vector<OrbisNetId> g_blaze_streams;
+
+void MarkBlazeStream(OrbisNetId s, bool blaze) {
+    std::scoped_lock lock{g_blaze_streams_mutex};
+    const auto it = std::find(g_blaze_streams.begin(), g_blaze_streams.end(), s);
+    if (blaze && it == g_blaze_streams.end()) {
+        g_blaze_streams.push_back(s);
+    } else if (!blaze && it != g_blaze_streams.end()) {
+        g_blaze_streams.erase(it);
+    }
+}
+
+bool IsBlazeStream(OrbisNetId s) {
+    std::scoped_lock lock{g_blaze_streams_mutex};
+    return std::find(g_blaze_streams.begin(), g_blaze_streams.end(), s) != g_blaze_streams.end();
+}
+
+std::string HeadHex(const void* buf, u64 len) {
+    const auto* bytes = static_cast<const u8*>(buf);
+    std::string hex;
+    for (u64 i = 0; i < std::min<u64>(len, 16); ++i) {
+        hex += fmt::format("{:02x}", bytes[i]);
+    }
+    return hex;
+}
+
 } // namespace
 
 namespace {
@@ -1037,6 +1067,13 @@ s32 PS4_SYSV_ABI sceNetConnect(OrbisNetId s, const OrbisNetSockaddr* addr, u32 a
         if (!local) {
             return SetErrno(ORBIS_NET_ECONNREFUSED);
         }
+    }
+    if (Trace::Enabled()) {
+        const bool inet = addr != nullptr && addr->sa_family == ORBIS_NET_AF_INET &&
+                          addrlen >= sizeof(OrbisNetSockaddrIn);
+        const u16 port_be = inet ? reinterpret_cast<const OrbisNetSockaddrIn*>(addr)->sin_port : 0;
+        const u16 port = static_cast<u16>((port_be >> 8) | ((port_be & 0xff) << 8));
+        MarkBlazeStream(s, port == Trace::BlazeSinkPort);
     }
     Core::Net::SocketInfo info{};
     if (const auto r = Core::Net::SocketGetInfo(s, &info); r.error != Error::Ok) {
@@ -2358,6 +2395,10 @@ s32 PS4_SYSV_ABI sceNetSendto(OrbisNetId s, const void* buf, u64 len, s32 flags,
         }
     }
     const s32 r = sceNetSendtoImpl(s, buf, len, flags, addr, addrlen);
+    if (Trace::Enabled() && addr == nullptr && IsBlazeStream(s)) {
+        Trace::Note(fmt::format("blaze send s={} len={} -> {} head {}", s, len,
+                                r >= 0 ? std::to_string(r) : ErrorCodeName(r), HeadHex(buf, len)));
+    }
     if (r > 0) {
         CountTraffic(s, true, r);
         NoteP2PPeer(s, true, addr, addrlen);
