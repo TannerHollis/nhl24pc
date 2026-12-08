@@ -167,6 +167,11 @@ jobs:
 
   windows:
     runs-on: windows-2022
+    # A precompiled header restored from ccache records the mtime of the cmake_pch.cxx that
+    # built it, and clang-cl rejects it against the freshly generated one. ccache's documented
+    # setup for precompiled headers: no timestamp in the PCH, and these sloppiness options.
+    env:
+      CCACHE_SLOPPINESS: pch_defines,time_macros,include_file_mtime,include_file_ctime
     steps:
     - uses: actions/checkout@v6
       with:
@@ -204,6 +209,9 @@ jobs:
         "CLANG_CL=$((Join-Path $bin 'clang-cl.exe').Replace([char]92, [char]47))" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
 
     - name: Configure CMake
+      env:
+        CFLAGS: -Xclang -fno-pch-timestamp
+        CXXFLAGS: -Xclang -fno-pch-timestamp
       run: cmake --fresh -G Ninja -B ${{github.workspace}}/build -DCMAKE_BUILD_TYPE=${{env.BUILD_TYPE}} -DCMAKE_INTERPROCEDURAL_OPTIMIZATION_RELEASE=ON -DCMAKE_C_COMPILER="$env:CLANG_CL" -DCMAKE_CXX_COMPILER="$env:CLANG_CL" -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
 
     - name: Build nhl24.exe
