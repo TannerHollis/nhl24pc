@@ -140,6 +140,10 @@ private:
         return &pending_binds.emplace_back(arena);
     }
 
+    /// Queues a sparse bind or unbind for the next submission. A range may appear only once in a
+    /// vkQueueBindSparse batch, so it replaces whatever is still pending where the two overlap.
+    void QueueArenaBind(const Buffer* arena, const vk::SparseMemoryBind& bind);
+
     const Buffer* GetArena(u64 first_block, u64 last_block);
 
     void EnsureResident(const Buffer* arena, u64 first_block, u64 last_block);
@@ -197,6 +201,7 @@ private:
     std::array<const Buffer*, NUM_ARENA_PAGES> address_space{};
     std::deque<Buffer> arenas;
     std::vector<ArenaBinds> pending_binds;
+    u64 replaced_binds{};
     Vulkan::Semaphore memory_semaphore;
 
     struct Backing : public Interval {

@@ -527,11 +527,10 @@ const Buffer* BufferCache::GetArena(u64 first_block, u64 last_block) {
     const u64 total_size = first_size + last_size;
     const u64 end_block = (first_addr + total_size) >> block_shift;
     auto* new_arena = &arenas.emplace_back(instance, first_addr, total_size, MemoryType::Sparse);
-    auto* bind = BindsForArena(new_arena);
     resident_ranges.ForEachInRange(base_block, end_block, [&](const Backing& backing) {
         const u64 start = std::max(base_block, backing.start);
         const u64 end = std::min(end_block, backing.end);
-        bind->binds.push_back(vk::SparseMemoryBind{
+        QueueArenaBind(new_arena, vk::SparseMemoryBind{
             .resourceOffset = (start - base_block) << block_shift,
             .size = (end - start) << block_shift,
             .memory = backing.memory,
@@ -587,7 +586,6 @@ void BufferCache::EnsureResident(const Buffer* arena, u64 first_block, u64 last_
         staging_pool.Request(resident_blocks * sizeof(vk::DeviceAddress), MemoryType::HostUncached);
 
     u64 memory_offset{};
-    ArenaBinds* binds = BindsForArena(arena);
     auto* bda_addrs = reinterpret_cast<vk::DeviceAddress*>(staging.mapped);
     u64 offset = staging.offset;
     for (const auto& range : bind_ranges) {
@@ -600,12 +598,13 @@ void BufferCache::EnsureResident(const Buffer* arena, u64 first_block, u64 last_
 
         LOG_DEBUG(Render, "Making range start={}, end={} resident", backing.start, backing.end);
 
-        const auto& bind = binds->binds.emplace_back(vk::SparseMemoryBind{
+        const vk::SparseMemoryBind bind = {
             .resourceOffset = (range.start << block_shift) - arena->cpu_addr,
             .size = (range.end - range.start) << block_shift,
             .memory = device_memory,
             .memoryOffset = memory_offset,
-        });
+        };
+        QueueArenaBind(arena, bind);
         memory_offset += bind.size;
 
         for (u32 block = 0; block < bind.size; block += block_size) {
@@ -796,7 +795,7 @@ u64 BufferCache::ReleaseIdleMemory(u64 min_idle_frames, bool wait) {
             if (begin >= end) {
                 continue;
             }
-            BindsForArena(&arena)->binds.push_back(vk::SparseMemoryBind{
+            QueueArenaBind(&arena, vk::SparseMemoryBind{
                 .resourceOffset = begin - arena.cpu_addr,
                 .size = end - begin,
             });
@@ -847,6 +846,49 @@ u64 BufferCache::ReleaseIdleMemory(u64 min_idle_frames, bool wait) {
     return freed;
 }
 
+void BufferCache::QueueArenaBind(const Buffer* arena, const vk::SparseMemoryBind& bind) {
+    auto& binds = BindsForArena(arena)->binds;
+    const u64 begin = bind.resourceOffset;
+    const u64 end = begin + bind.size;
+    const auto overlaps = [begin, end](const vk::SparseMemoryBind& other) {
+        return other.resourceOffset < end && begin < other.resourceOffset + other.size;
+    };
+    if (std::ranges::none_of(binds, overlaps)) {
+        binds.push_back(bind);
+        return;
+    }
+    boost::container::small_vector<vk::SparseMemoryBind, 32> kept;
+    for (const vk::SparseMemoryBind& old : binds) {
+        if (!overlaps(old)) {
+            kept.push_back(old);
+            continue;
+        }
+        const u64 old_begin = old.resourceOffset;
+        const u64 old_end = old_begin + old.size;
+        const u64 from = std::max<u64>(begin, old_begin);
+        LOG_WARNING(Render, "[sparse-overlap] #{}: {:#x}+{:#x} pending {} replaced by {} tick {}",
+                    ++replaced_binds, arena->cpu_addr + from, std::min<u64>(end, old_end) - from,
+                    old.memory ? "bind" : "unbind", bind.memory ? "bind" : "unbind",
+                    scheduler.CurrentTick());
+        if (old_begin < begin) {
+            vk::SparseMemoryBind head = old;
+            head.size = begin - old_begin;
+            kept.push_back(head);
+        }
+        if (old_end > end) {
+            vk::SparseMemoryBind tail = old;
+            tail.resourceOffset = end;
+            tail.size = old_end - end;
+            if (tail.memory) {
+                tail.memoryOffset += end - old_begin;
+            }
+            kept.push_back(tail);
+        }
+    }
+    kept.push_back(bind);
+    binds = std::move(kept);
+}
+
 void BufferCache::SubmitPendingArenaBinds(Vulkan::SubmitInfo& info) {
     if (pending_binds.empty()) {
         return;
@@ -866,13 +908,20 @@ void BufferCache::SubmitPendingArenaBinds(Vulkan::SubmitInfo& info) {
     const u64 signal_tick = memory_semaphore.NextTick();
     const auto signal_sema = memory_semaphore.Handle();
 
+    // Bind batches are unordered without this, and a range can be unbound by one and bound again
+    // by the next.
+    const u64 previous_tick = signal_tick - 1;
     const vk::TimelineSemaphoreSubmitInfo timeline_si = {
+        .waitSemaphoreValueCount = 1u,
+        .pWaitSemaphoreValues = &previous_tick,
         .signalSemaphoreValueCount = 1u,
         .pSignalSemaphoreValues = &signal_tick,
     };
 
     const vk::BindSparseInfo sparse_info = {
         .pNext = &timeline_si,
+        .waitSemaphoreCount = 1u,
+        .pWaitSemaphores = &signal_sema,
         .bufferBindCount = static_cast<u32>(buffer_binds.size()),
         .pBufferBinds = buffer_binds.data(),
         .signalSemaphoreCount = 1u,
