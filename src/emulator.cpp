@@ -601,12 +601,14 @@ void Emulator::Run(std::filesystem::path file, std::vector<std::string> args,
 
     std::string game_title = fmt::format("{} - {} <{}>", id, title, app_version);
     // nhlport: the port has its own name; the emulator identity stays in the log.
-    LOG_INFO(Loader, "{} (shadPS4 v{} {} {}) running {}", NHLPORT_TITLE, Common::g_version,
+    LOG_INFO(Loader, "{} (based on HajDEO v{} {}, shadPS4 v{} {} {}) running {}",
+             NHLPORT_TITLE, NHLPORT_UPSTREAM_VERSION, NHLPORT_UPSTREAM_COMMIT, Common::g_version,
              Common::g_scm_branch, Common::g_scm_desc, game_title);
     Diag::SetSessionInfo("game", game_title);
-    Diag::SetSessionInfo("port", fmt::format("{} (shadPS4 v{} {} {})", NHLPORT_TITLE,
-                                             Common::g_version, Common::g_scm_branch,
-                                             Common::g_scm_desc));
+    Diag::SetSessionInfo("port", fmt::format("{} (based on HajDEO v{} {}, shadPS4 v{} {} {})",
+                                             NHLPORT_TITLE, NHLPORT_UPSTREAM_VERSION,
+                                             NHLPORT_UPSTREAM_COMMIT, Common::g_version,
+                                             Common::g_scm_branch, Common::g_scm_desc));
     Diag::SetGuestMemProbe([] {
         auto* memory = Core::Memory::Instance();
         return std::tuple<u64, u64, u64>{memory->GetTotalDirectSize(),

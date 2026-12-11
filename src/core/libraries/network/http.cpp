@@ -1752,7 +1752,7 @@ int PS4_SYSV_ABI sceHttpSendRequest(int reqId, const void* postData, u64 size) {
         fmt::format("web      {} {}://{}:{}{}{}", HttpMethodName(plan.method), plan.scheme,
                     plan.host, plan.port, plan.path,
                     online ? "" : "  -> sent to the stand-in's web port instead"));
-    if (Libraries::Net::Trace::Enabled() && !plan.body.empty()) {
+    if (Libraries::Net::Trace::Logging() && !plan.body.empty()) {
         // Request bodies are small text (XML/JSON) or binary; keep the printable part.
         std::string text;
         for (size_t i = 0; i < plan.body.size() && i < 1500; ++i) {
@@ -1776,7 +1776,12 @@ int PS4_SYSV_ABI sceHttpSendRequest(int reqId, const void* postData, u64 size) {
         s32 worker_errno = 0;
         u32 success_event_bits = 0; // 0 = no event (offline path uses failure bits)
 
-        if (Libraries::Net::Trace::Enabled() &&
+        if (Libraries::Net::Trace::Enabled() && !Libraries::Net::Trace::ServerKnown()) {
+            // Online, but the player has not signed in to a server yet: as with no internet.
+            SynthesizeTransportFailureResponse(local_res);
+            worker_errno = ORBIS_HTTP_ERROR_RESOLVER_ENODNS;
+        } else if (
+            Libraries::Net::Trace::Enabled() &&
             plan.host.find("gosredirector") != std::string::npos &&
             plan.path.find("getServerInstance") != std::string::npos) {
             // nhlport trace mode: answer EA's server directory ourselves, pointing at this PC.

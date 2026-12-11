@@ -519,8 +519,7 @@ namespace NhlPort
     // ------------------------------------------------------------------ the form
     public class LauncherForm : Form
     {
-        const string FallbackVersion = "0.9.5";
-        string PortVersion = FallbackVersion; // taken from the version resource of nhl24.exe when present
+        string PortVersion = BuildInfo.Version; // replaced by the version resource of nhl24.exe when present
         const string DefaultTitleId = "CUSA37933";
         static readonly string[] SupportedTitleIds = { "CUSA37933", "CUSA37934" };
         readonly string baseDir;
@@ -583,6 +582,8 @@ namespace NhlPort
             gamePathFile = Path.Combine(baseDir, "user", "game_path.txt");
             gameExe = Path.Combine(baseDir, "nhl24.exe");
 
+            AddMissingSettings();
+
             background = LoadImage("background.png");
             playImage = LoadImage("btn.png");
             padImage = LoadImage("ps4_pad.png");
@@ -600,10 +601,10 @@ namespace NhlPort
                     if (fvi.FileMajorPart + fvi.FileMinorPart + fvi.FileBuildPart > 0)
                     {
                         PortVersion = fvi.FileMajorPart + "." + fvi.FileMinorPart + "." + fvi.FileBuildPart;
-                        // hotfix releases carry a letter suffix (0.9.2b) in the product version string
+                        // hotfix letters (0.9.2b) and playtest builds (0.10.0-playtest.1) are only in the product version
                         string product = fvi.ProductVersion ?? "";
                         if (product.StartsWith(PortVersion) && product.Length > PortVersion.Length &&
-                            char.IsLetter(product[PortVersion.Length]))
+                            (char.IsLetter(product[PortVersion.Length]) || product[PortVersion.Length] == '-'))
                             PortVersion = product;
                     }
                 }
@@ -911,6 +912,24 @@ namespace NhlPort
             sb.AppendLine("override_controller_color = false, 0, 0, 255");
             Directory.CreateDirectory(Path.GetDirectoryName(inputPath));
             File.WriteAllText(inputPath, sb.ToString(), new UTF8Encoding(false));
+        }
+
+        // Updates are unzipped over the old folder, so the zip keeps its default settings in defaults\
+        // and only the files the player does not have yet are copied to user\.
+        void AddMissingSettings()
+        {
+            foreach (var name in new[] { "config.json", @"input_config\default.ini", @"input_config\global.ini" })
+            {
+                try
+                {
+                    var from = Path.Combine(baseDir, "defaults", name);
+                    var to = Path.Combine(baseDir, "user", name);
+                    if (!File.Exists(from) || File.Exists(to)) continue;
+                    Directory.CreateDirectory(Path.GetDirectoryName(to));
+                    File.Copy(from, to);
+                }
+                catch (Exception) { } // the game and the launcher have their own defaults
+            }
         }
 
         // ------------------------------------------------------------------ config.json

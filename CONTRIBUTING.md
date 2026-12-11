@@ -3,6 +3,46 @@ SPDX-FileCopyrightText: 2024 shadPS4 Emulator Project
 SPDX-License-Identifier: GPL-2.0-or-later
 -->
 
+# Contributing
+
+Online play has two halves: the game, which is in this repository, and the server, which is a separate, private
+project. You can build the game here and play offline, but you can't run online play from this repository alone.
+
+## Working on the game
+
+Anyone can open an issue or a pull request. You don't need special access.
+
+| You can work on this here | This needs the server too |
+|---|---|
+| Graphics and performance | Matchmaking and how matches are run |
+| Menus and in-game settings | Online modes that don't work yet |
+| The launcher and the Linux version | How accounts and sign-in work on the server |
+| The game's side of online play, such as the Network tab and the sign-in page | Records, scores and stats |
+
+Many online changes need both halves. If yours might, ask on [Discord](https://discord.gg/6hXCbkj7n) before you
+start. Someone with server access will need to test it.
+
+Before you send a pull request, check that the port builds and the [unit tests](docs/DEVELOPER_TOOLS.md#unit-tests)
+pass. Don't include game files, saves, logs or crash dumps.
+
+## Using AI
+
+This fork is built with help from AI (Claude), and you can use AI too. If you do:
+
+- **Say so** in your pull request, and what you used it for.
+- **Understand it.** Be able to explain every change.
+- **Test it** before you send it, and say how.
+
+## Working on the server
+
+Apply in **#become-a-developer** on [Discord](https://discord.gg/6hXCbkj7n). The owner reviews each request and
+may say no.
+
+## Fixing the base game
+
+If your fix isn't about online play, it may belong in [HajDEO's project](https://github.com/HajDEO/nhl24pc), which
+ours is based on. Check there first. A fix made there helps everyone, and we bring HajDEO's changes into ours.
+
 # Style guidelines
 
 ## General Rules
@@ -13,11 +53,6 @@ SPDX-License-Identifier: GPL-2.0-or-later
 * Use namespaces often
 * Avoid the use of C-style casts and instead prefer C++-style static_cast and reinterpret_cast. Try to avoid using dynamic_cast. Never use const_cast except for when dealing with external const-incorrect APIs.
 
-## A.I. Rules
-
-* AI use should always be disclosed and described. If a user is found to have used AI without disclosure, they may be banned from making further PRs.
-* Descriptions and comments should never be written by AI, everything needs to be human written, so it is human readable.
-* Any AI-generated code that you wish to keep in the PR needs to be pre-reviewed and polished. The user needs to be able to logically explain their decisions, including those of any AI they use, regardless of the code's functionality.
 ## Naming Rules
 
 * Functions: `PascalCase`

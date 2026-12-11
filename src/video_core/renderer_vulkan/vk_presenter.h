@@ -73,9 +73,19 @@ public:
         return pp_settings;
     }
 
+    /// nhlport: the gamma the game asks for, used unless the player chose one in the overlay.
+    void SetGameGamma(float gamma) {
+        game_gamma = gamma;
+        ApplyGamma();
+    }
+    void ApplyGamma();
+
     const Instance& GetInstance() const {
         return instance;
     }
+
+    /// nhlport: takes the FSR values from the settings (at start and when the account changes).
+    void ApplyFsrSettings();
 
     HostPasses::FsrPass::Settings& GetFsrSettingsRef() {
         return fsr_settings;
@@ -137,6 +147,7 @@ private:
     Instance instance;
     HostPasses::FsrPass fsr_pass;
     HostPasses::FsrPass::Settings fsr_settings{};
+    float game_gamma = 1.0f;
     HostPasses::PostProcessingPass::Settings pp_settings{};
     HostPasses::PostProcessingPass pp_pass;
     AmdGpu::Liverpool* liverpool;

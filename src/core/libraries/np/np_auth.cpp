@@ -113,7 +113,7 @@ s32 GetAuthorizationCode(s32 req_id, const OrbisNpAuthGetAuthorizationCodeParame
     }
 
     request.state = NpAuthRequestState::Complete;
-    if (!g_shadnet_enabled) {
+    if (!g_shadnet_enabled || !PortAccount::MayGoOnline()) {
         request.result = ORBIS_NP_ERROR_SIGNED_OUT;
         // If the request is processed in some form, and it's an async request, then it returns OK.
         if (request.async) {
@@ -141,8 +141,11 @@ s32 GetAuthorizationCode(s32 req_id, const OrbisNpAuthGetAuthorizationCodeParame
     }
     request.result = ORBIS_OK;
     Libraries::Pad::AutopilotNoteSignInCode();
+    // The part after ':' is the account's session token, which must not be in a log people share.
     LOG_INFO(Lib_NpAuth, "req_id = {:#x}, async = {}, scope = '{}', code = '{}', issuer_id = {:#x}",
-             req_id, request.async, param->scope ? param->scope : "(null)", auth_code->code,
+             req_id, request.async, param->scope ? param->scope : "(null)",
+             code.find(':') == std::string::npos ? code
+                                                 : code.substr(0, code.find(':')) + ":(hidden)",
              ORBIS_NP_AUTH_ISSUER_ID);
     return ORBIS_OK;
 }

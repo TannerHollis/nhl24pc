@@ -44,6 +44,7 @@ set(SETTINGS_TEST_SOURCES
 
     # Tests
     test_emulator_settings.cpp
+    test_log_redact.cpp
 )
 
 set(NGS2_TEST_SOURCES

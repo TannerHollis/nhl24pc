@@ -80,6 +80,9 @@ s32 Lookup(std::string hostname, bool allow_literal, std::vector<u32>* addrs) {
             return 0;
         }
     }
+    if (Trace::Enabled() && !Trace::ServerKnown()) {
+        return ORBIS_NET_ERROR_RESOLVER_ENODNS; // online, but not signed in to a server yet
+    }
     if (Trace::Enabled()) {
         // Trace mode: no DNS query is sent; every name resolves to the stand-in.
         Trace::NoteOnce(fmt::format("lookup   {}  -> answered {}", hostname, Trace::ServerHost()));

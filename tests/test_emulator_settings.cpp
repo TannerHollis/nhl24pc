@@ -283,6 +283,125 @@ TEST_F(EmulatorSettingsTest, ConfigModeDefaultResolvesGameSpecificWhenPresent) {
     EXPECT_TRUE(temp_settings->IsNeo());
 }
 
+// tests for the panel settings (saved as they change, per account)
+
+namespace {
+std::shared_ptr<EmulatorSettingsImpl> Restart() {
+    auto s = std::make_shared<EmulatorSettingsImpl>();
+    EmulatorSettingsImpl::SetInstance(s);
+    s->Load();
+    return s;
+}
+} // namespace
+
+TEST_F(EmulatorSettingsTest, PanelMuteSurvivesRestart) {
+    temp_settings->Load();
+    EXPECT_FALSE(temp_settings->PanelSettingsChanged());
+    temp_settings->SetAudioMuted(true);
+    EXPECT_TRUE(temp_settings->PanelSettingsChanged());
+    ASSERT_TRUE(temp_settings->SavePanelSettings());
+    EXPECT_FALSE(temp_settings->PanelSettingsChanged());
+    EXPECT_TRUE(Restart()->IsAudioMuted());
+}
+
+TEST_F(EmulatorSettingsTest, PanelEveryValueSurvivesRestart) {
+    temp_settings->Load();
+    for (const char* account : {"", "Player One"}) {
+        temp_settings->UsePanelSettingsOf(account);
+        temp_settings->SetAudioMuted(true);
+        temp_settings->SetVolumeSlider(37);
+        temp_settings->SetSDLMainOutputDevice("Headphones");
+        temp_settings->SetFlipRateIgnored(!temp_settings->IsFlipRateIgnored());
+        temp_settings->SetFsrEnabled(true);
+        temp_settings->SetRcasEnabled(false);
+        temp_settings->SetRcasAttenuation(1234);
+        temp_settings->SetOverlayGamma(130);
+        temp_settings->SetPresentMode("Immediate");
+        temp_settings->SetFullScreen(true);
+        temp_settings->SetFullScreenDisplay("Left");
+        temp_settings->SetInternalScreenWidth(2560u);
+        temp_settings->SetInternalScreenHeight(1440u);
+        temp_settings->SetGpuId(1);
+        temp_settings->SetShowFpsCounter(true);
+        temp_settings->SetShowNetworkOverlay(true);
+        temp_settings->SetShowPingWeb(false);
+        temp_settings->SetNetworkOverlayCompact(true);
+        temp_settings->SetSlowLinkMs(222);
+        const json want = temp_settings->PanelSettings();
+        ASSERT_TRUE(temp_settings->SavePanelSettings());
+        temp_settings = Restart();
+        temp_settings->UsePanelSettingsOf(account);
+        EXPECT_EQ(temp_settings->PanelSettings(), want) << account;
+    }
+}
+
+TEST_F(EmulatorSettingsTest, PanelSaveKeepsOtherKeysAndOneOffFlags) {
+    WriteJson(ConfigJson(), json{{"GPU", {{"full_screen", false}, {"window_width", 1111}}},
+                                 {"Launcher", {{"language", "en"}}}});
+    temp_settings->Load();
+    temp_settings->SetFullScreen(true); // --fullscreen
+    temp_settings->MarkPanelSettingsSaved();
+    temp_settings->SetVolumeSlider(50);
+    ASSERT_TRUE(temp_settings->SavePanelSettings());
+    const json j = ReadJson(ConfigJson());
+    EXPECT_EQ(j["General"]["volume_slider"], 50);
+    EXPECT_EQ(j["GPU"]["full_screen"], false);
+    EXPECT_EQ(j["GPU"]["window_width"], 1111);
+    EXPECT_EQ(j["Launcher"]["language"], "en");
+    EXPECT_FALSE(fs::exists(temp_dir->path() / "config.json.tmp"));
+}
+
+TEST_F(EmulatorSettingsTest, AccountStartsFromThisPcAndStaysApart) {
+    temp_settings->Load();
+    temp_settings->SetVolumeSlider(40);
+    ASSERT_TRUE(temp_settings->SavePanelSettings());
+
+    temp_settings->UsePanelSettingsOf("Alice");
+    EXPECT_EQ(temp_settings->GetVolumeSlider(), 40); // first sign-in: nothing resets
+    temp_settings->SetAudioMuted(true);
+    ASSERT_TRUE(temp_settings->SavePanelSettings());
+
+    temp_settings->UsePanelSettingsOf("Bob"); // another account starts from the PC, not Alice
+    EXPECT_FALSE(temp_settings->IsAudioMuted());
+    temp_settings->SetVolumeSlider(10);
+    ASSERT_TRUE(temp_settings->SavePanelSettings());
+
+    temp_settings->UsePanelSettingsOf(""); // sign out
+    EXPECT_FALSE(temp_settings->IsAudioMuted());
+    EXPECT_EQ(temp_settings->GetVolumeSlider(), 40);
+    EXPECT_FALSE(temp_settings->PanelSettingsChanged());
+
+    temp_settings = Restart();
+    EXPECT_EQ(temp_settings->GetVolumeSlider(), 40);
+    temp_settings->UsePanelSettingsOf("ALICE"); // names ignore case
+    EXPECT_TRUE(temp_settings->IsAudioMuted());
+    EXPECT_EQ(temp_settings->GetVolumeSlider(), 40);
+}
+
+TEST_F(EmulatorSettingsTest, FullSaveAndReloadWhileAccountInUse) {
+    temp_settings->Load();
+    temp_settings->UsePanelSettingsOf("Alice");
+    temp_settings->SetAudioMuted(true);
+    ASSERT_TRUE(temp_settings->Save()); // e.g. the emulator's own settings dialog
+    EXPECT_EQ(ReadJson(ConfigJson())["Audio"]["audio_muted"], false);
+    ASSERT_TRUE(temp_settings->Load());
+    EXPECT_TRUE(temp_settings->IsAudioMuted());
+    temp_settings->UsePanelSettingsOf("");
+    EXPECT_FALSE(temp_settings->IsAudioMuted());
+}
+
+TEST_F(EmulatorSettingsTest, BrokenAccountFileIsKeptAside) {
+    temp_settings->Load();
+    const auto dir = temp_dir->path() / "account_settings";
+    fs::create_directories(dir);
+    std::ofstream(dir / "account-alice.json") << "{ half";
+    temp_settings->SetVolumeSlider(33);
+    temp_settings->UsePanelSettingsOf("Alice");
+    EXPECT_EQ(temp_settings->GetVolumeSlider(), 33);
+    EXPECT_TRUE(fs::exists(dir / "account-alice.json.bad"));
+    EXPECT_EQ(ReadJson(dir / "account-alice.json")["volume_slider"], 33);
+}
+
 // tests for global config.json file
 
 TEST_F(EmulatorSettingsTest, SaveCreatesConfigJson) {

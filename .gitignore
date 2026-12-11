@@ -425,6 +425,8 @@ result
 # nhlport: the ready-to-run package is tracked (the VS template ignores [Rr]elease/), minus the data
 # the emulator and launcher create inside it
 !/release/
+/release/*
+!/release/user/
 /release/user/home/
 /release/user/log/
 /release/user/cache/
@@ -449,7 +451,13 @@ result
 /build/
 /NHL24-PC-Linux-v*.tar.gz
 /NHL24-PC-v*-x86_64.AppImage
+/nhl24-pc-online-v*
 
 # Local PGO / Windows build trees
 /build-pgo-*/
 /build-win/
+/build-tests/
+
+# Crash dumps: raw memory, can hold sign-in tokens
+*.dmp
+*.mem

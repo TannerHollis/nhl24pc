@@ -1,0 +1,68 @@
+# SPDX-FileCopyrightText: Copyright 2024 shadPS4 Emulator Project
+# SPDX-License-Identifier: GPL-2.0-or-later
+name: Bug report
+description: Something in the game, launcher or settings doesn't work
+title: "[Bug]: "
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Need help, or have a problem playing online? Please ask on [Discord](https://discord.gg/6hXCbkj7n) instead.
+
+        **Don't attach crash dumps (`.dmp` or `.mem` files), logs or `account.json`.** Crash dumps can contain what someone needs to get into your account. If we need a log, we'll ask you to send it privately.
+
+        Please don't post the online server's address, and don't ask for game files.
+  - type: checkboxes
+    id: checklist
+    attributes:
+      label: Before you send
+      options:
+        - label: I looked for an existing report of this problem.
+          required: true
+        - label: I haven't included crash dumps, logs, `account.json` or the server's address.
+          required: true
+  - type: textarea
+    id: desc
+    attributes:
+      label: What happened?
+      description: Include what you expected to happen instead.
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: How can we make it happen?
+      description: List the steps, and say if it happens every time.
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Version
+      description: It's in the game window's title.
+    validations:
+      required: true
+  - type: dropdown
+    id: upstream
+    attributes:
+      label: Does it also happen in HajDEO's version?
+      options:
+        - I haven't tried
+        - "Yes"
+        - "No"
+    validations:
+      required: true
+  - type: input
+    id: os
+    attributes:
+      label: Windows or Linux version
+      placeholder: "Example: Windows 11"
+    validations:
+      required: true
+  - type: input
+    id: hardware
+    attributes:
+      label: Processor, graphics card and memory
+      placeholder: "Example: Ryzen 5 4500, RTX 5060 8 GB, 16 GB"
+    validations:
+      required: true

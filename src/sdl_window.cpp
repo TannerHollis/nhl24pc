@@ -342,9 +342,11 @@ void WindowSDL::WaitEvent() {
     case SDL_EVENT_TOGGLE_FULLSCREEN: {
         if (SDL_GetWindowFlags(window) & SDL_WINDOW_FULLSCREEN) {
             SDL_SetWindowFullscreen(window, 0);
+            EmulatorSettings.SetFullScreen(false); // the overlay saves it
         } else {
             PlaceOnFullscreenDisplay(window);
             SDL_SetWindowFullscreen(window, SDL_WINDOW_FULLSCREEN);
+            EmulatorSettings.SetFullScreen(true);
         }
         break;
     }

@@ -5,6 +5,8 @@ SPDX-License-Identifier: GPL-2.0-or-later
 
 ## Build shadPS4 for macOS
 
+> This is shadPS4's own guide, kept for reference. To build NHL24 PC, see the [README](../README.md#build).
+
 ### Install the necessary tools to build shadPS4:
 
 First, make sure you have **Xcode 26.0 or newer** installed.

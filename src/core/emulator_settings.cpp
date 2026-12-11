@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <algorithm>
+#include <cstdio>
 #include <fstream>
 #include <iomanip>
 #include <map>
@@ -15,6 +16,10 @@
 #include "emulator_state.h"
 
 #include <SDL3/SDL_messagebox.h>
+#include <fmt/format.h>
+#ifdef _WIN32
+#include <io.h>
+#endif
 
 using json = nlohmann::json;
 
@@ -232,6 +237,271 @@ void EmulatorSettingsImpl::ClearGameSpecificOverrides() {
     ClearGroupOverrides(m_vulkan);
 }
 
+// ── nhlport: panel settings, per account or per PC ───────────────────
+namespace {
+
+struct PanelKey {
+    const char* section; // in config.json
+    const char* key;
+};
+constexpr PanelKey PanelKeys[] = {
+    {"Audio", "audio_muted"},
+    {"General", "volume_slider"},
+    {"Audio", "sdl_main_output_device"},
+    {"GPU", "ignore_flip_rate"},
+    {"GPU", "fsr_enabled"},
+    {"GPU", "rcas_enabled"},
+    {"GPU", "rcas_attenuation"},
+    {"GPU", "overlay_gamma"},
+    {"GPU", "present_mode"},
+    {"GPU", "full_screen"},
+    {"GPU", "full_screen_display"},
+    {"GPU", "internal_screen_width"},
+    {"GPU", "internal_screen_height"},
+    {"Vulkan", "gpu_id"},
+    {"General", "show_fps_counter"},
+    {"General", "show_network_overlay"},
+    {"General", "show_ping_web"},
+    {"General", "network_overlay_compact"},
+    {"General", "slow_link_ms"},
+};
+
+template <typename F>
+void VisitPanelSettings(GeneralSettings& general, AudioSettings& audio, GPUSettings& gpu,
+                        VulkanSettings& vulkan, F&& f) {
+    f("audio_muted", audio.audio_muted);
+    f("volume_slider", general.volume_slider);
+    f("sdl_main_output_device", audio.sdl_main_output_device);
+    f("ignore_flip_rate", gpu.ignore_flip_rate);
+    f("fsr_enabled", gpu.fsr_enabled);
+    f("rcas_enabled", gpu.rcas_enabled);
+    f("rcas_attenuation", gpu.rcas_attenuation);
+    f("overlay_gamma", gpu.overlay_gamma);
+    f("present_mode", gpu.present_mode);
+    f("full_screen", gpu.full_screen);
+    f("full_screen_display", gpu.full_screen_display);
+    f("internal_screen_width", gpu.internal_screen_width);
+    f("internal_screen_height", gpu.internal_screen_height);
+    f("gpu_id", vulkan.gpu_id);
+    f("show_fps_counter", general.show_fps_counter);
+    f("show_network_overlay", general.show_network_overlay);
+    f("show_ping_web", general.show_ping_web);
+    f("network_overlay_compact", general.network_overlay_compact);
+    f("slow_link_ms", general.slow_link_ms);
+}
+
+/// Writes a whole new file beside the old one, then swaps it in, so a crash leaves one or the
+/// other, never half a file.
+bool WriteFileSafely(const std::filesystem::path& path, const std::string& text) {
+    auto tmp = path;
+    tmp += ".tmp";
+#ifdef _WIN32
+    FILE* f = _wfopen(tmp.c_str(), L"wb");
+#else
+    FILE* f = std::fopen(tmp.c_str(), "wb");
+#endif
+    if (!f) {
+        LOG_ERROR(Config, "Failed to open {} for writing", tmp.string());
+        return false;
+    }
+    bool ok = std::fwrite(text.data(), 1, text.size(), f) == text.size();
+    ok = std::fflush(f) == 0 && ok;
+#ifdef _WIN32
+    ok = _commit(_fileno(f)) == 0 && ok; // on disk before the swap
+#endif
+    ok = std::fclose(f) == 0 && ok;
+    std::error_code ec;
+    if (ok) {
+        std::filesystem::rename(tmp, path, ec);
+    }
+    if (!ok || ec) {
+        LOG_ERROR(Config, "Failed to write {}: {}", path.string(), ok ? ec.message() : "disk error");
+        return false;
+    }
+    return true;
+}
+
+/// Account names as file names: lower case, anything unusual as %XX. The "account-" in front
+/// keeps names Windows reserves (con, nul) usable.
+std::filesystem::path AccountSettingsPath(const std::string& account) {
+    std::string name = "account-";
+    for (const unsigned char c : account) {
+        if (c >= 'A' && c <= 'Z') {
+            name += static_cast<char>(c - 'A' + 'a');
+        } else if ((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' || c == '-') {
+            name += static_cast<char>(c);
+        } else {
+            name += fmt::format("%{:02x}", c);
+        }
+    }
+    return Common::FS::GetUserPath(Common::FS::PathType::UserDir) / "account_settings" /
+           (name + ".json");
+}
+
+} // namespace
+
+json EmulatorSettingsImpl::PanelSettings() {
+    json out = json::object();
+    VisitPanelSettings(m_general, m_audio, m_gpu, m_vulkan,
+                       [&out](const char* key, const auto& s) { out[key] = s.value; });
+    return out;
+}
+
+void EmulatorSettingsImpl::ApplyPanelSettings(const json& values) {
+    VisitPanelSettings(m_general, m_audio, m_gpu, m_vulkan, [&values](const char* key, auto& s) {
+        const auto it = values.find(key);
+        if (it == values.end()) {
+            return;
+        }
+        try {
+            s.value = it->template get<std::decay_t<decltype(s.value)>>();
+        } catch (const std::exception& e) {
+            LOG_ERROR(Config, "Ignoring the saved {}: {}", key, e.what());
+        }
+    });
+}
+
+void EmulatorSettingsImpl::MarkPanelSettingsSaved() {
+    std::scoped_lock lock{m_panel_mutex};
+    m_panel_saved = PanelSettings();
+}
+
+bool EmulatorSettingsImpl::PanelSettingsChanged() {
+    std::scoped_lock lock{m_panel_mutex};
+    return PanelSettings() != m_panel_saved;
+}
+
+bool EmulatorSettingsImpl::WriteAccountPanelSettings() {
+    const auto path = AccountSettingsPath(m_panel_account);
+    const json now = PanelSettings();
+    try {
+        std::error_code ec;
+        std::filesystem::create_directories(path.parent_path(), ec);
+        // Only what changed goes over the file, as for this PC's settings.
+        json file = json::object();
+        if (std::ifstream in{path}; in.good()) {
+            file = json::parse(in, nullptr, false);
+        }
+        if (!file.is_object()) {
+            file = json::object();
+        }
+        for (const auto& [key, value] : now.items()) {
+            if (!file.contains(key) || !m_panel_saved.contains(key) ||
+                m_panel_saved[key] != value) {
+                file[key] = value;
+            }
+        }
+        if (!WriteFileSafely(path, file.dump(2))) {
+            return false;
+        }
+    } catch (const std::exception& e) {
+        LOG_ERROR(Config, "Error saving the account's settings: {}", e.what());
+        return false;
+    }
+    m_panel_saved = now;
+    return true;
+}
+
+bool EmulatorSettingsImpl::SavePanelSettings() {
+    std::scoped_lock lock{m_panel_mutex};
+    const json now = PanelSettings();
+    if (now == m_panel_saved) {
+        return true;
+    }
+    std::string changed;
+    for (const auto& [key, value] : now.items()) {
+        if (!m_panel_saved.contains(key) || m_panel_saved[key] != value) {
+            changed += fmt::format(" {}={}", key, value.dump());
+        }
+    }
+    if (!m_panel_account.empty()) {
+        if (!WriteAccountPanelSettings()) {
+            return false;
+        }
+    } else {
+        const auto path = Common::FS::GetUserPath(Common::FS::PathType::UserDir) / "config.json";
+        try {
+            json file;
+            {
+                std::ifstream in{path};
+                file = in.good() ? json::parse(in, nullptr, false) : json{};
+            }
+            if (!file.is_object()) {
+                return Save(); // missing or unreadable: write all of it
+            }
+            for (const auto& [section, key] : PanelKeys) {
+                if (!m_panel_saved.contains(key) || m_panel_saved[key] != now[key]) {
+                    file[section][key] = now[key];
+                }
+            }
+            std::ostringstream text;
+            text << std::setw(2) << file;
+            if (!WriteFileSafely(path, text.str())) {
+                return false;
+            }
+        } catch (const std::exception& e) {
+            LOG_ERROR(Config, "Error saving settings: {}", e.what());
+            return false;
+        }
+        m_panel_saved = now;
+    }
+    LOG_INFO(Config, "Settings saved for {}:{}",
+             m_panel_account.empty() ? "this PC" : m_panel_account, changed);
+    return true;
+}
+
+void EmulatorSettingsImpl::LoadAccountPanelSettings() {
+    const auto path = AccountSettingsPath(m_panel_account);
+    json file;
+    {
+        std::ifstream in{path};
+        if (in.good()) {
+            file = json::parse(in, nullptr, false);
+            if (!file.is_object()) {
+                in.close();
+                LOG_ERROR(Config, "{} is not valid; kept as .bad", path.string());
+                auto bad = path;
+                bad += ".bad";
+                std::error_code ec;
+                std::filesystem::rename(path, bad, ec);
+            }
+        }
+    }
+    if (file.is_object()) {
+        ApplyPanelSettings(file);
+        m_panel_saved = PanelSettings();
+        LOG_INFO(Config, "Using the settings of account {}", m_panel_account);
+    } else {
+        m_panel_saved = json::object();
+        WriteAccountPanelSettings();
+        LOG_INFO(Config, "Account {} starts with this PC's settings", m_panel_account);
+    }
+}
+
+std::string EmulatorSettingsImpl::PanelSettingsAccount() {
+    std::scoped_lock lock{m_panel_mutex};
+    return m_panel_account;
+}
+
+void EmulatorSettingsImpl::UsePanelSettingsOf(const std::string& account) {
+    std::scoped_lock lock{m_panel_mutex};
+    if (account == m_panel_account) {
+        return;
+    }
+    if (m_panel_account.empty()) {
+        m_panel_pc = PanelSettings();
+    } else {
+        ApplyPanelSettings(m_panel_pc);
+    }
+    m_panel_account = account;
+    if (account.empty()) {
+        m_panel_saved = PanelSettings();
+        LOG_INFO(Config, "Using this PC's settings");
+    } else {
+        LoadAccountPanelSettings();
+    }
+}
+
 bool EmulatorSettingsImpl::Save(const std::string& serial) {
     try {
         if (!serial.empty()) {
@@ -310,6 +580,17 @@ bool EmulatorSettingsImpl::Save(const std::string& serial) {
             j["GPU"] = m_gpu;
             j["Vulkan"] = m_vulkan;
 
+            // While an account's settings are in use, this PC's own stay as they are in the file.
+            std::scoped_lock panel_lock{m_panel_mutex};
+            if (!m_panel_account.empty()) {
+                for (const auto& [section, key] : PanelKeys) {
+                    const auto it = m_panel_pc.find(key);
+                    if (it != m_panel_pc.end()) {
+                        j[section][key] = *it;
+                    }
+                }
+            }
+
             // Read the existing file so we can preserve keys unknown to this build
             json existing = json::object();
             if (std::ifstream existingIn{path}; existingIn.good()) {
@@ -331,13 +612,16 @@ bool EmulatorSettingsImpl::Save(const std::string& serial) {
                 SyncLegacyNetworkKeys(existing["General"], existing["General"], j["Network"]);
             }
 
-            std::ofstream out(path);
-            if (!out) {
-                LOG_ERROR(Config, "Failed to open config for writing: {}", path.string());
+            std::ostringstream text;
+            text << std::setw(2) << existing;
+            if (!WriteFileSafely(path, text.str())) {
                 return false;
             }
-            out << std::setw(2) << existing;
-            return !out.fail();
+            if (!m_panel_account.empty()) {
+                return WriteAccountPanelSettings();
+            }
+            m_panel_saved = PanelSettings();
+            return true;
         }
     } catch (const std::exception& e) {
         LOG_ERROR(Config, "Error saving settings: {}", e.what());
@@ -438,8 +722,16 @@ bool EmulatorSettingsImpl::Load(const std::string& serial) {
                 SetDefaultValues();
                 Save();
             }
+            std::scoped_lock panel_lock{m_panel_mutex};
+            m_panel_pc = PanelSettings();
+            m_panel_saved = m_panel_pc;
             if (GetConfigVersion() != Common::g_scm_rev) {
+                const std::string account = std::exchange(m_panel_account, {}); // the PC's file only
                 Save();
+                m_panel_account = account;
+            }
+            if (!m_panel_account.empty()) {
+                LoadAccountPanelSettings(); // reloaded while an account's settings are in use
             }
             return true;
         } else {

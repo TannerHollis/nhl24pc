@@ -53,7 +53,7 @@ sudo pacman -S base-devel clang git cmake ninja sdl2 vulkan-validation-layers li
 Клонируйте репозиторий вместе с подмодулями и соберите текущую ветку:
 
 ```bash
-git clone --recursive https://github.com/HajDEO/nhl24pc.git
+git clone --recursive https://github.com/TannerHollis/nhl24pc.git
 cd nhl24pc
 cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release \
   -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++
@@ -85,27 +85,27 @@ cmake --build build --parallel "$(nproc)"
 
 ## AppImage
 
-Workflow также создаёт `NHL24-PC-v<версия>-x86_64.AppImage`. В одном исполняемом файле находятся
+Workflow также создаёт `nhl24-pc-online-v<версия>-linux.AppImage`. В одном исполняемом файле находятся
 эмулятор, Python, Tk, лаунчеры, шаблон конфигурации и патч игры. Видеодрайвер и Vulkan предоставляет
 система.
 
 ```bash
-chmod +x NHL24-PC-v0.9.5-x86_64.AppImage
-./NHL24-PC-v0.9.5-x86_64.AppImage
+chmod +x nhl24-pc-online-*-linux.AppImage
+./nhl24-pc-online-*-linux.AppImage
 ```
 
 AppImage доступен только для чтения, поэтому игры, сохранения, настройки и логи хранятся в
 `${XDG_DATA_HOME:-$HOME/.local/share}/nhl24pc`. Для другого диска укажите абсолютный путь:
 
 ```bash
-NHL24_DATA_ROOT=/mnt/games/NHL24-PC ./NHL24-PC-v0.9.5-x86_64.AppImage
+NHL24_DATA_ROOT=/mnt/games/NHL24-PC ./nhl24-pc-online-*-linux.AppImage
 ```
 
 Консольный установщик доступен из того же файла:
 
 ```bash
-./NHL24-PC-v0.9.5-x86_64.AppImage install /путь/к/base.pkg /путь/к/update.pkg
-./NHL24-PC-v0.9.5-x86_64.AppImage play
+./nhl24-pc-online-*-linux.AppImage install /путь/к/base.pkg /путь/к/update.pkg
+./nhl24-pc-online-*-linux.AppImage play
 ```
 
 Чтобы создать AppImage после сборки `build/nhl24`, установите `python3-tk`, `curl` и

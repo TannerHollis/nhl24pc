@@ -2395,7 +2395,7 @@ s32 PS4_SYSV_ABI sceNetSendto(OrbisNetId s, const void* buf, u64 len, s32 flags,
         }
     }
     const s32 r = sceNetSendtoImpl(s, buf, len, flags, addr, addrlen);
-    if (Trace::Enabled() && addr == nullptr && IsBlazeStream(s)) {
+    if (Trace::Logging() && addr == nullptr && IsBlazeStream(s)) {
         Trace::Note(fmt::format("blaze send s={} len={} -> {} head {}", s, len,
                                 r >= 0 ? std::to_string(r) : ErrorCodeName(r), HeadHex(buf, len)));
     }

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # NHL 24 PC - native Linux installer and launcher (no Wine or PowerShell).
-# Works with the current https://github.com/HajDEO/nhl24pc source. Python 3.8+,
+# Works with the current https://github.com/TannerHollis/nhl24pc source. Python 3.8+,
 # standard library only.
 #
 #   ./nhl24-linux.py install BASE.pkg [UPDATE.pkg]   extract + patch + config + menu entry

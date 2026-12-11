@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Copyright 2026 nhl24pc contributors
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #pragma once
@@ -10,7 +11,7 @@
 #include "common/types.h"
 
 // nhlport: player accounts for online play through our own server
-// (design: work/standin-rs/docs/ACCOUNTS.md, port side = sections 1, 3 and 4).
+// (see docs/ONLINE_PLAY.md).
 //
 // The player signs in on an ImGui page with a username and password. The account service on the
 // server (HTTPS, POST JSON under /account/v1/) answers with a session bundle. While signed in, the
@@ -25,9 +26,53 @@
 // DPAPI (current user).
 namespace PortAccount {
 
+/// Call first in main(), before any log is opened. After a restart from inside the game, waits for
+/// the old copy to exit and moves its logs to log/before-restart-<time>/. Does nothing otherwise.
+void FinishRestart();
+
+/// Copies the player's saves to <user>/saves-before-online once, before the first run that a player
+/// starts online. False if that failed: the game must not start then. Call after the settings load.
+bool BackUpSavesBeforeOnline();
+
 /// Loads <user>/account.json and, if a refresh token was remembered, refreshes the session in the
 /// background. Safe to call more than once.
 void Start();
+
+/// The player's choice in Settings > Network, read once from account.json: "Play online" is on and
+/// a usable server address is saved. Decides Libraries::Net::Trace::Enabled(). The test harness
+/// (NHLPORT_HARNESS=1) ignores it unless NHLPORT_PLAY_ONLINE_SETTING=1 is set too, so a test run
+/// never goes online because of what the player chose.
+bool PlayOnlineAtStart();
+
+/// False while a player's online mode has no account signed in: the game must not go online as a
+/// placeholder then. Always true under NHLPORT_NET_TRACE=1.
+bool MayGoOnline();
+
+/// Settings > Network, "Online server". One stored value (account.json), shown here and on the
+/// account page.
+struct OnlineSettings {
+    std::string server;          // saved address, may be empty
+    bool play_online = false;    // saved choice
+    bool online_now = false;     // this run is in online mode
+    bool from_env = false;       // ... because an environment variable decided it
+    std::string env_server;      // server an environment variable sets for this run
+    bool signed_in = false;      // the address cannot change while signed in
+    bool busy = false;
+    bool restart_needed = false; // the saved choice differs from this run
+    bool can_restart = false;    // RestartForOnlineSetting may be offered
+};
+OnlineSettings GetOnlineSettings();
+/// Both save at once and return "" or the reason it was not saved, for the player.
+std::string SetOnlineServer(const std::string& address);
+std::string SetPlayOnline(bool on);
+/// Restarts the game so the saved choice takes effect; false if it could not.
+bool RestartForOnlineSetting();
+/// Whose panel settings to use: the signed-in account, or the remembered one until the player signs
+/// out (so they apply from the start, also without a connection). "" = this PC's own, and always
+/// under the test harness unless NHLPORT_ACCOUNT_SETTINGS=1. Safe before Start().
+std::string SettingsOwner();
+/// True once after the account page's "Open Settings > Network" was pressed.
+bool TakeNetworkTabRequest();
 
 /// The identity the game should see, while signed in.
 struct GameIdentity {
@@ -58,7 +103,7 @@ std::optional<std::string> AuthCodeForGame();
 void DrawWindow(bool* open);
 /// One-line status for other panels, e.g. "Signed in as Name" or "Not signed in".
 std::string StatusLine();
-/// True once at start when the page should open by itself: a server is configured, nothing was
+/// True once at start when the page should open by itself: online mode, nothing was
 /// remembered (or the silent refresh failed). Returns true only once.
 bool ShouldOpenAtStart();
 
@@ -66,6 +111,8 @@ bool ShouldOpenAtStart();
 /// the player signs in, creates an account, picks "Play without an account" or closes the page
 /// (also while a remembered sign-in is being refreshed at start). Never set when NHLPORT_AUTOPILOT
 /// is set or account.json says play_without_account.
+/// In a player's online mode (PlayOnlineAtStart) only signing in ends it: there is no server to
+/// go to otherwise, so the game stays offline.
 bool HoldingSignIn();
 /// sceUserServiceGetUserName reports each name it hands to the game (logged when it changes), so
 /// the page can tell when the game still shows an older name.
@@ -81,8 +128,8 @@ struct ServerPing {
 /// background poll running for a few seconds, so call it while the numbers are shown.
 std::optional<std::vector<ServerPing>> ServerPingTable();
 
-/// True when an account server address is configured (account.json or NHLPORT_ACCOUNT_SERVER),
-/// signed in or not. Offline play with no server is never touched by the score report.
+/// True in online mode with a server address (account.json or NHLPORT_ACCOUNT_SERVER), signed in
+/// or not. Offline play is never touched by the score report.
 bool ServerConfigured();
 
 /// What PostSigned got back.

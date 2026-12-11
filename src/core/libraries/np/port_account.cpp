@@ -1,6 +1,7 @@
+// SPDX-FileCopyrightText: Copyright 2026 nhl24pc contributors
 // SPDX-License-Identifier: GPL-2.0-or-later
 
-// nhlport: player accounts (see port_account.h and work/standin-rs/docs/ACCOUNTS.md).
+// nhlport: player accounts (see port_account.h and docs/ONLINE_PLAY.md).
 
 #include <algorithm>
 #include <atomic>
@@ -8,16 +9,22 @@
 #include <cstdio>
 #include <cstring>
 #include <ctime>
+#include <cwchar>
 #include <filesystem>
 #include <functional>
 #include <fstream>
+#include <iterator>
 #include <map>
 #include <mutex>
 #include <optional>
+#include <system_error>
 #include <thread>
+#include <tuple>
+#include <utility>
 #include <vector>
 
 #include <httplib.h>
+#include <fmt/format.h>
 #include <SDL3/SDL_events.h>
 #include <imgui.h>
 #include <nlohmann/json.hpp>
@@ -33,8 +40,10 @@
 
 #include "common/logging/log.h"
 #include "common/path_util.h"
+#include "core/emulator_settings.h"
 #include "core/libraries/net/net_trace.h"
 #include "core/libraries/np/port_account.h"
+#include "core/libraries/np/port_address.h"
 #include "core/libraries/pad/pad.h"
 #include "core/net/p2p_link_view.h"
 #include "core/user_settings.h"
@@ -44,9 +53,9 @@ namespace PortAccount {
 namespace {
 
 using json = nlohmann::json;
-constexpr u16 DefaultPort = 10443;           // ACCOUNTS.md section 2
-// Sent with every account request; the server refuses games older than it allows
-// (STANDIN_MIN_CLIENT). Not the port's version: raise it only when a change means older games can
+constexpr u16 DefaultPort = 10443;           // the account server, when no port is given
+// Sent with every account request; the server refuses games older than it allows.
+// Not the port's version: raise it only when a change means older games can
 // no longer play online matches with this one.
 constexpr int OnlineVersion = 1;
 constexpr s64 RefreshAheadSeconds = 10 * 60; // renew the 12 h session token this early
@@ -261,11 +270,16 @@ enum class Page { SignIn, Create, Reset };
 struct State {
     std::mutex m;
     bool loaded = false;
-    std::string server; // host[:port]; empty = accounts not set up
+    std::string server;       // host[:port] used this run; empty = accounts not set up
+    std::string saved_server; // the player's (account.json); an environment variable can differ
+    bool server_from_env = false;
+    bool play_online = false; // the player's choice (account.json), in effect from the next start
+    bool want_network_tab = false;
     std::string device;
     std::map<std::string, std::string> pins; // "host:port" -> SHA-256 of the certificate (hex)
     std::string remembered_user;
     std::string remembered_blob; // DPAPI-encrypted refresh token
+    std::string remembered_server; // ... and the server it belongs to
     bool remember = false;       // keep the current session's refresh token on disk
     std::optional<Session> session;
     bool busy = false;
@@ -302,16 +316,39 @@ std::filesystem::path ConfigPath() {
     return Common::FS::GetUserPath(Common::FS::PathType::UserDir) / "account.json";
 }
 
+bool EnvIs1(const char* name) {
+    const char* v = std::getenv(name);
+    return v && *v == '1';
+}
+
+const char* EnvServer() {
+    const char* v = std::getenv("NHLPORT_ACCOUNT_SERVER");
+    return v && *v ? v : nullptr;
+}
+
+// Online because the player chose so in Settings > Network, not through NHLPORT_NET_TRACE.
+bool PlayerOnline() {
+    return Libraries::Net::Trace::Enabled() && !Libraries::Net::Trace::Logging();
+}
+
+// Offline play never contacts a server, whatever is saved.
+bool MayContactServer() {
+    return Libraries::Net::Trace::Enabled() || EnvServer() != nullptr ||
+           Libraries::Net::Trace::ServerAddress() != 0;
+}
+
 // Caller holds g.m.
-void SaveLocked() {
+bool SaveLocked() {
     json j;
-    j["server"] = g.server;
+    j["server"] = g.saved_server;
+    j["play_online"] = g.play_online;
     j["device"] = g.device;
     j["pins"] = g.pins;
     j["play_without_account"] = g.play_without_account;
     if (!g.remembered_blob.empty()) {
         j["remembered"] = {{"username", g.remembered_user},
-                           {"refresh_token_dpapi", Base64Encode(g.remembered_blob)}};
+                           {"refresh_token_dpapi", Base64Encode(g.remembered_blob)},
+                           {"server", g.remembered_server}};
     }
     const auto path = ConfigPath();
     auto tmp = path;
@@ -320,7 +357,7 @@ void SaveLocked() {
         std::ofstream f(tmp, std::ios::binary | std::ios::trunc);
         if (!f) {
             LOG_ERROR(Lib_NpManager, "account: cannot write {}", tmp.string());
-            return;
+            return false;
         }
         f << j.dump(2);
     }
@@ -329,6 +366,7 @@ void SaveLocked() {
     if (ec) {
         LOG_ERROR(Lib_NpManager, "account: cannot replace {}: {}", path.string(), ec.message());
     }
+    return !ec;
 }
 
 void LoadLocked() {
@@ -345,7 +383,11 @@ void LoadLocked() {
     if (f) {
         try {
             const json j = json::parse(f);
-            g.server = JsonString(j, "server");
+            g.saved_server = JsonString(j, "server");
+            g.remembered_server = g.saved_server; // files from before it was saved with the token
+            if (const auto it = j.find("play_online"); it != j.end() && it->is_boolean()) {
+                g.play_online = it->get<bool>();
+            }
             if (const auto d = JsonString(j, "device"); !d.empty()) {
                 g.device = d;
             }
@@ -359,6 +401,9 @@ void LoadLocked() {
             if (const auto it = j.find("remembered"); it != j.end() && it->is_object()) {
                 g.remembered_user = JsonString(*it, "username");
                 g.remembered_blob = Base64Decode(JsonString(*it, "refresh_token_dpapi"));
+                if (const auto s = JsonString(*it, "server"); !s.empty()) {
+                    g.remembered_server = s;
+                }
             }
             if (const auto it = j.find("play_without_account"); it != j.end() && it->is_boolean()) {
                 g.play_without_account = it->get<bool>();
@@ -368,16 +413,20 @@ void LoadLocked() {
                       ConfigPath().string(), e.what());
         }
     }
+    g.server = g.saved_server;
     // The account service runs inside the stand-in, so NHLPORT_SERVER moves it too.
-    if (const char* env = std::getenv("NHLPORT_ACCOUNT_SERVER"); env && *env) {
+    if (const char* env = EnvServer()) {
         g.server = env;
+        g.server_from_env = true;
     } else if (Libraries::Net::Trace::ServerAddress() != 0) {
         g.server = Libraries::Net::Trace::ServerHost();
+        g.server_from_env = true;
     }
-    if (g.server.empty() && Libraries::Net::Trace::Enabled()) {
-        g.server = Libraries::Net::Trace::ServerHost();
+    if (g.server.empty() && Libraries::Net::Trace::Logging()) {
+        g.server = Libraries::Net::Trace::ServerHost(); // test harness: a stand-in on this PC
     }
-    g.hold = Libraries::Net::Trace::Enabled() && !autopilot && !g.play_without_account;
+    g.hold = PlayerOnline() || (Libraries::Net::Trace::Enabled() && !autopilot &&
+                                !g.play_without_account);
     if (g.hold) {
         LOG_INFO(Lib_NpManager, "account: holding the game's PSN sign-in until the player "
                                 "signs in or chooses to play without an account");
@@ -431,6 +480,10 @@ Reply Post(const std::string& endpoint, const json& request) {
     Reply reply;
     std::string address;
     std::string pinned;
+    if (!MayContactServer()) {
+        reply.failure = "Turn on \"Play online\" in Settings > Network first.";
+        return reply;
+    }
     {
         std::scoped_lock lock{g.m};
         address = g.server;
@@ -438,7 +491,7 @@ Reply Post(const std::string& endpoint, const json& request) {
     std::string host;
     u16 port = 0;
     if (!SplitAddress(address, host, port)) {
-        reply.failure = "Set the online server address first.";
+        reply.failure = "Enter the server's address in Settings > Network first.";
         return reply;
     }
     const std::string key = (host.find(':') != std::string::npos ? "[" + host + "]" : host) +
@@ -550,10 +603,16 @@ void RememberLocked(bool remember) {
         if (const auto blob = Protect(g.session->refresh_token)) {
             g.remembered_blob = *blob;
             g.remembered_user = g.session->username;
+            g.remembered_server = g.server;
         } else {
             g.remembered_blob.clear();
+#ifdef _WIN32
             g.message = "Signed in, but Windows could not encrypt the saved sign-in, so it was "
                         "not remembered.";
+#else
+            g.message = "Signed in. This PC can't remember your sign-in yet, so you'll need to "
+                        "sign in each time.";
+#endif
             g.message_is_error = true;
         }
     } else {
@@ -592,7 +651,7 @@ void ReleaseHold(const char* why) {
 
 const auto g_process_start = std::chrono::steady_clock::now();
 
-// Run by work/auto/run_session.ps1 (NHLPORT_HARNESS=1, or NHLPORT_DIAG which it always sets).
+// Automated test runs set NHLPORT_HARNESS=1 or NHLPORT_DIAG.
 bool UnderHarness() {
     const char* h = std::getenv("NHLPORT_HARNESS");
     return (h && *h == '1') || std::getenv("NHLPORT_DIAG") != nullptr;
@@ -619,87 +678,52 @@ void LogRestartState(const char* why, const char* what) {
                 UnderHarness());
 }
 
-// Starts this exe again once this process has exited (same folder, arguments and environment),
-// then asks the port to quit the normal way.
-void RestartGame() {
+#ifdef _WIN32
+// Tells the new copy which process to wait for; see FinishRestart.
+constexpr const wchar_t* RestartAfterEnv = L"NHLPORT_RESTART_AFTER";
+#endif
+
+// Starts this exe again (same folder, arguments and environment), then asks the port to quit the
+// normal way. The new copy waits in FinishRestart until this one has exited.
+bool RestartGame() {
 #ifdef _WIN32
     wchar_t exe[MAX_PATH] = {};
-    GetModuleFileNameW(nullptr, exe, MAX_PATH);
-    wchar_t cwd[MAX_PATH] = {};
-    GetCurrentDirectoryW(MAX_PATH, cwd);
-    // Arguments = the command line after the program token.
-    std::wstring args = GetCommandLineW();
-    if (!args.empty() && args[0] == L'"') {
-        const auto close = args.find(L'"', 1);
-        args = close == std::wstring::npos ? L"" : args.substr(close + 1);
-    } else {
-        const auto space = args.find(L' ');
-        args = space == std::wstring::npos ? L"" : args.substr(space + 1);
-    }
-    while (!args.empty() && args.front() == L' ') {
-        args.erase(args.begin());
-    }
-    const auto quote = [](std::wstring v) {
-        std::wstring out = L"'";
-        for (const wchar_t c : v) {
-            out += c;
-            if (c == L'\'') {
-                out += L'\'';
-            }
-        }
-        return out + L"'";
-    };
-    // After this process exits, its logs move to log\before-restart-<time>\ so the new
-    // process (which truncates shad_log.txt and friends) cannot overwrite them.
-    const std::wstring log_dir = Common::FS::GetUserPath(Common::FS::PathType::LogDir).wstring();
-    std::wstring ps = L"Wait-Process -Id " + std::to_wstring(GetCurrentProcessId()) +
-                      L" -ErrorAction SilentlyContinue; $d = Join-Path " + quote(log_dir) +
-                      L" ('before-restart-' + (Get-Date -Format 'yyyyMMdd-HHmmss')); "
-                      L"New-Item -ItemType Directory $d | Out-Null; Get-ChildItem " +
-                      quote(log_dir) +
-                      L" -File | Where-Object { $_.Extension -in '.txt','.log','.csv' } | "
-                      L"Move-Item -Destination $d; Start-Process -FilePath " + quote(exe) +
-                      L" -WorkingDirectory " + quote(cwd);
-    if (!args.empty()) {
-        ps += L" -ArgumentList " + quote(args);
-    }
-    // -EncodedCommand (base64 of UTF-16LE) avoids any quoting trouble with paths or arguments.
-    std::string utf16;
-    for (const wchar_t c : ps) {
-        utf16.push_back(static_cast<char>(c & 0xFF));
-        utf16.push_back(static_cast<char>((c >> 8) & 0xFF));
-    }
-    const std::string encoded = Base64Encode(utf16);
-    std::wstring cmd = L"powershell.exe -NoProfile -NonInteractive -WindowStyle Hidden "
-                       L"-EncodedCommand " +
-                       std::wstring(encoded.begin(), encoded.end());
+    const DWORD exe_length = GetModuleFileNameW(nullptr, exe, MAX_PATH);
+    std::wstring command_line = GetCommandLineW();
     STARTUPINFOW si{};
     si.cb = sizeof(si);
     PROCESS_INFORMATION pi{};
-    if (!CreateProcessW(nullptr, cmd.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr,
-                        cwd, &si, &pi)) {
+    SetEnvironmentVariableW(RestartAfterEnv, std::to_wstring(GetCurrentProcessId()).c_str());
+    const bool started = exe_length > 0 && exe_length < MAX_PATH &&
+                         CreateProcessW(exe, command_line.data(), nullptr, nullptr, FALSE, 0,
+                                        nullptr, nullptr, &si, &pi);
+    SetEnvironmentVariableW(RestartAfterEnv, nullptr);
+    if (!started) {
         SetMessage("Could not restart the game by itself; please close it and start it again.",
                    true);
-        return;
+        return false;
     }
     CloseHandle(pi.hThread);
     CloseHandle(pi.hProcess);
-    LOG_INFO(Lib_NpManager, "account: restarting the game to go online with the account");
+    LOG_INFO(Lib_NpManager, "account: restarting the game");
     SDL_Event event;
     SDL_memset(&event, 0, sizeof(event));
     event.type = SDL_EVENT_QUIT;
     SDL_PushEvent(&event);
+    return true;
+#else
+    return false;
 #endif
 }
 
 // One server setting: the game's own traffic goes to the machine the account service is on.
-void FollowAccountServer() {
+bool FollowAccountServer() {
     std::string host;
     u16 port = 0;
     {
         std::scoped_lock lock{g.m};
         if (!SplitAddress(g.server, host, port)) {
-            return;
+            return false;
         }
     }
     addrinfo hints{};
@@ -708,14 +732,17 @@ void FollowAccountServer() {
     if (getaddrinfo(host.c_str(), nullptr, &hints, &found) != 0 || found == nullptr) {
         LOG_WARNING(Lib_NpManager, "account: cannot resolve {}; game traffic stays on this PC",
                     host);
-        return;
+        return false;
     }
     const u32 address = reinterpret_cast<const sockaddr_in*>(found->ai_addr)->sin_addr.s_addr;
     freeaddrinfo(found);
     Libraries::Net::Trace::SetServerAddress(address);
     LOG_INFO(Lib_NpManager, "account: game traffic goes to {}",
              Libraries::Net::Trace::ServerHost());
+    return true;
 }
+
+void ClearSessionLocked(bool forget_saved);
 
 bool ApplyBundle(const json& b, bool remember) {
     Session s;
@@ -742,13 +769,23 @@ bool ApplyBundle(const json& b, bool remember) {
         g.message_is_error = false;
         RememberLocked(remember);
     }
-    FollowAccountServer();
+    if (!FollowAccountServer() && PlayerOnline()) {
+        std::scoped_lock lock{g.m};
+        ClearSessionLocked(false);
+        g.message = "Signed in, but the server's IPv4 address could not be found, so the game "
+                    "cannot go online. Check the address in Settings > Network.";
+        g.message_is_error = true;
+        return false;
+    }
     ReleaseHold("signed in");
     return true;
 }
 
 void ClearSessionLocked(bool forget_saved) {
     g.session.reset();
+    if (PlayerOnline() && !g.game_latched) {
+        g.hold = true; // no account, so the game must not go online as a placeholder
+    }
     if (forget_saved) {
         g.remembered_blob.clear();
         g.remembered_user.clear();
@@ -917,6 +954,12 @@ void Start() {
             std::scoped_lock lock{g.m};
             LoadLocked();
             blob = g.remembered_blob;
+            // A saved sign-in goes only to the server it came from, and never while offline.
+            if (!MayContactServer() ||
+                (PlayerOnline() &&
+                 !SameAddress(g.remembered_server, g.server, DefaultPort))) {
+                blob.clear();
+            }
             if (g.server.empty() || blob.empty()) {
                 g.start_check_done = true;
             }
@@ -966,7 +1009,7 @@ std::optional<GameIdentity> GameView();
 bool ServerConfigured() {
     std::scoped_lock lock{g.m};
     LoadLocked();
-    return !g.server.empty();
+    return !g.server.empty() && MayContactServer();
 }
 
 SignedReply PostSigned(const std::string& endpoint, const std::string& body) {
@@ -1094,8 +1137,11 @@ std::optional<s32> UserIdFor(u64 account_id) {
 std::string StatusLine() {
     Start();
     std::scoped_lock lock{g.m};
+    if (!MayContactServer()) {
+        return "Online account: offline (see the Network tab to play online)";
+    }
     if (g.server.empty()) {
-        return "Online account: not set up";
+        return "Online account: enter a server address in the Network tab";
     }
     if (g.session) {
         return "Online account: signed in as " + g.session->username;
@@ -1125,6 +1171,204 @@ void NoteUserNameGiven(const std::string& name) {
     }
 }
 
+bool PlayOnlineAtStart() {
+    // Called from Trace::Enabled(), also with g.m held: reads the file itself, takes no lock.
+    static const bool online = [] {
+        if (EnvIs1("NHLPORT_HARNESS") && !EnvIs1("NHLPORT_PLAY_ONLINE_SETTING")) {
+            return false;
+        }
+        std::ifstream f(ConfigPath(), std::ios::binary);
+        const json j = f ? json::parse(f, nullptr, false) : json{};
+        if (!j.is_object()) {
+            return false;
+        }
+        const auto it = j.find("play_online");
+        return it != j.end() && it->is_boolean() && it->get<bool>() &&
+               AddressProblem(JsonString(j, "server")).empty();
+    }();
+    return online;
+}
+
+std::string SettingsOwner() {
+    static const bool off = UnderHarness() && !EnvIs1("NHLPORT_ACCOUNT_SETTINGS");
+    if (off) {
+        return {};
+    }
+    std::scoped_lock lock{g.m};
+    if (g.session) {
+        return g.session->username;
+    }
+    if (g.loaded) {
+        return g.remembered_blob.empty() ? std::string{} : g.remembered_user;
+    }
+    // Before Start(): only look, so nothing else of the account starts earlier than it did.
+    std::ifstream f(ConfigPath(), std::ios::binary);
+    const json j = f ? json::parse(f, nullptr, false) : json{};
+    if (!j.is_object()) {
+        return {};
+    }
+    const auto it = j.find("remembered");
+    if (it == j.end() || !it->is_object() || JsonString(*it, "refresh_token_dpapi").empty()) {
+        return {};
+    }
+    return JsonString(*it, "username");
+}
+
+bool MayGoOnline() {
+    return !PlayerOnline() || GameView().has_value();
+}
+
+OnlineSettings GetOnlineSettings() {
+    Start();
+    std::scoped_lock lock{g.m};
+    OnlineSettings o;
+    o.server = g.saved_server;
+    o.play_online = g.play_online;
+    o.online_now = Libraries::Net::Trace::Enabled();
+    const char* trace = std::getenv("NHLPORT_NET_TRACE");
+    o.from_env = trace && *trace;
+    if (g.server_from_env) {
+        o.env_server = g.server;
+    }
+    o.signed_in = g.session.has_value();
+    o.busy = g.busy;
+    const bool wanted = g.play_online && AddressProblem(g.saved_server).empty();
+    o.restart_needed = !o.from_env && wanted != o.online_now;
+    o.can_restart = !UnderHarness();
+    return o;
+}
+
+std::string SetOnlineServer(const std::string& typed) {
+    Start();
+    const std::string address = CleanAddress(typed);
+    if (!address.empty()) {
+        if (auto problem = AddressProblem(address); !problem.empty()) {
+            return problem;
+        }
+    }
+    std::scoped_lock lock{g.m};
+    if (g.session || g.busy) {
+        return "Sign out on the account page before changing the server.";
+    }
+    const auto before = std::pair{g.saved_server, g.play_online};
+    g.saved_server = address;
+    if (address.empty()) {
+        g.play_online = false;
+    }
+    if (!SaveLocked()) {
+        std::tie(g.saved_server, g.play_online) = before;
+        return "The address could not be saved (user\\account.json cannot be written).";
+    }
+    if (!g.server_from_env) {
+        // Also for this run, so a mistyped address can be put right without a restart.
+        g.server = address.empty() && Libraries::Net::Trace::Logging()
+                       ? Libraries::Net::Trace::ServerHost()
+                       : address;
+    }
+    return {};
+}
+
+std::string SetPlayOnline(bool on) {
+    Start();
+    std::scoped_lock lock{g.m};
+    if (on) {
+        if (auto problem = AddressProblem(g.saved_server); !problem.empty()) {
+            return problem;
+        }
+    }
+    const bool before = g.play_online;
+    g.play_online = on;
+    if (!SaveLocked()) {
+        g.play_online = before;
+        return "The choice could not be saved (user\\account.json cannot be written).";
+    }
+    return {};
+}
+
+void FinishRestart() {
+#ifdef _WIN32
+    wchar_t value[16] = {};
+    const DWORD length = GetEnvironmentVariableW(RestartAfterEnv, value, std::size(value));
+    if (length == 0 || length >= std::size(value)) {
+        return;
+    }
+    SetEnvironmentVariableW(RestartAfterEnv, nullptr);
+    const DWORD old_process = std::wcstoul(value, nullptr, 10);
+    if (const HANDLE handle = OpenProcess(SYNCHRONIZE, FALSE, old_process)) {
+        WaitForSingleObject(handle, INFINITE);
+        CloseHandle(handle);
+    }
+
+    // Keep the old copy's logs: this one is about to overwrite them.
+    namespace fs = std::filesystem;
+    const auto log_dir = Common::FS::GetUserPath(Common::FS::PathType::LogDir);
+    std::error_code ec;
+    std::vector<fs::path> logs;
+    for (fs::directory_iterator it{log_dir, ec}, end; !ec && it != end; it.increment(ec)) {
+        const auto extension = it->path().extension();
+        if (extension == ".txt" || extension == ".log" || extension == ".csv") {
+            logs.push_back(it->path());
+        }
+    }
+    if (logs.empty()) {
+        return;
+    }
+    SYSTEMTIME now{};
+    GetLocalTime(&now);
+    const auto kept = log_dir / fmt::format("before-restart-{:04}{:02}{:02}-{:02}{:02}{:02}",
+                                            now.wYear, now.wMonth, now.wDay, now.wHour,
+                                            now.wMinute, now.wSecond);
+    fs::create_directories(kept, ec);
+    for (const auto& log : logs) {
+        fs::rename(log, kept / log.filename(), ec);
+    }
+#endif
+}
+
+bool BackUpSavesBeforeOnline() {
+    namespace fs = std::filesystem;
+    if (!PlayerOnline()) {
+        return true;
+    }
+    const auto backup =
+        Common::FS::GetUserPath(Common::FS::PathType::UserDir) / "saves-before-online";
+    const auto saves = EmulatorSettings.GetHomeDir();
+    std::error_code ec;
+    if (fs::exists(backup, ec) || !fs::exists(saves, ec)) {
+        return !ec;
+    }
+    // Copied under another name first, so a half-made copy never counts as the backup.
+    auto unfinished = backup;
+    unfinished += ".part";
+    fs::remove_all(unfinished, ec);
+    if (!ec) {
+        fs::copy(saves, unfinished, fs::copy_options::recursive, ec);
+    }
+    if (!ec) {
+        fs::rename(unfinished, backup, ec);
+    }
+    if (ec) {
+        LOG_ERROR(Lib_NpManager, "account: cannot back up the saves to {}: {}", backup.string(),
+                  ec.message());
+        return false;
+    }
+    LOG_INFO(Lib_NpManager, "account: backed up the saves to {}", backup.string());
+    return true;
+}
+
+bool RestartForOnlineSetting() {
+    {
+        std::scoped_lock lock{g.m};
+        LogRestartState("Play online changed", "pressed");
+    }
+    return RestartGame();
+}
+
+bool TakeNetworkTabRequest() {
+    std::scoped_lock lock{g.m};
+    return std::exchange(g.want_network_tab, false);
+}
+
 bool HoldingSignIn() {
     Start();
     std::scoped_lock lock{g.m};
@@ -1142,9 +1386,8 @@ void DrawWindow(bool* open) {
     using namespace ImGui;
     Start();
     // Text fields keep their contents between frames; passwords are wiped after each use.
-    static char server_buf[256];
     static char device_buf[64];
-    static bool server_init = false;
+    static bool fields_init = false;
     static char user_buf[32];
     static char pass_buf[160];
     static char pass2_buf[160];
@@ -1157,9 +1400,8 @@ void DrawWindow(bool* open) {
 
     State& s = g;
     std::unique_lock lock{s.m};
-    if (!server_init) {
-        server_init = true;
-        std::snprintf(server_buf, sizeof(server_buf), "%s", s.server.c_str());
+    if (!fields_init) {
+        fields_init = true;
         std::snprintf(device_buf, sizeof(device_buf), "%s", s.device.c_str());
         std::snprintf(user_buf, sizeof(user_buf), "%s", s.remembered_user.c_str());
     }
@@ -1169,14 +1411,19 @@ void DrawWindow(bool* open) {
     if (!Begin("Online account", open, ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_NoDocking) ||
         !*open) {
         End();
-        if (!*open && s.hold) {
+        if (!*open && s.hold && !PlayerOnline()) {
             // Closed without deciding: go on without an account this time, ask again next start.
             lock.unlock();
             ReleaseHold("account page closed");
         }
         return;
     }
-    if (s.hold && !s.session) {
+    if (PlayerOnline() && !s.session && !s.game_latched) {
+        TextWrapped("Sign in or create an account to play online. Until then the game runs "
+                    "offline. You can close this page and come back to it from the Home key's "
+                    "Account tab.");
+        Separator();
+    } else if (s.hold && !s.session) {
         TextWrapped("Sign in to play online with your account. The game waits for you here "
                     "before it goes online.");
         if (Button("Play without an account")) {
@@ -1232,18 +1479,20 @@ void DrawWindow(bool* open) {
         Separator();
     }
 
-    // Server address ("online server address" setting): sign-in and, once signed in, all game
-    // traffic (FollowAccountServer).
+    // The server's address is set in Settings > Network: sign-in and, once signed in, all game
+    // traffic go there (FollowAccountServer).
     SeparatorText("Server");
+    Text("Server: %s", s.server.empty() ? "none yet" : s.server.c_str());
+    SameLine();
+    if (Button("Open Settings > Network")) {
+        s.want_network_tab = true;
+    }
     BeginDisabled(busy || s.session.has_value());
     SetNextItemWidth(-120.0f);
-    InputTextWithHint("Server address", "host or host:port (port 10443 if left out)", server_buf,
-                      sizeof(server_buf));
-    SetNextItemWidth(-120.0f);
-    InputText("This PC's name", device_buf, sizeof(device_buf));
-    if (s.server != server_buf || s.device != device_buf) {
-        if (Button("Save server")) {
-            s.server = server_buf;
+    const bool name_entered = InputText("This PC's name", device_buf, sizeof(device_buf),
+                                        ImGuiInputTextFlags_EnterReturnsTrue);
+    if (s.device != device_buf) {
+        if (Button("Save name") || name_entered) {
             s.device = device_buf;
             SaveLocked();
         }
@@ -1251,9 +1500,6 @@ void DrawWindow(bool* open) {
         TextDisabled("not saved yet");
     }
     EndDisabled();
-    if (s.session) {
-        TextDisabled("Sign out to change the server.");
-    }
 
     const auto validate_new = [&](bool need_user) -> bool {
         if (need_user && !ValidUsername(user_buf)) {
@@ -1268,7 +1514,8 @@ void DrawWindow(bool* open) {
         s.message_is_error = true;
         return false;
     };
-    const bool server_ready = !s.server.empty();
+    const bool may_contact = MayContactServer();
+    const bool server_ready = !s.server.empty() && may_contact;
     // Offers a restart (logs why, once per reason). Under the test harness the game must not
     // relaunch itself: the harness only tracks the process it started (saves, stand-in).
     const auto restart_offer = [&](const char* why) {
@@ -1522,8 +1769,13 @@ void DrawWindow(bool* open) {
             }
         }
         EndDisabled();
-        if (!server_ready) {
-            TextDisabled("Enter and save the server address first.");
+        if (s.server.empty()) {
+            TextColored(ImVec4(1.0f, 0.8f, 0.2f, 1.0f),
+                        "Enter the server's address in Settings > Network first.");
+        } else if (!may_contact) {
+            TextColored(ImVec4(1.0f, 0.8f, 0.2f, 1.0f),
+                        "The game is offline. Turn on \"Play online\" in Settings > Network, "
+                        "then restart the game.");
         }
         if (s.game_latched) {
             TextColored(ImVec4(1.0f, 0.8f, 0.2f, 1.0f),

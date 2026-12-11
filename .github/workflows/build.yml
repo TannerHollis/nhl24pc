@@ -8,6 +8,8 @@ name: Build
 
 on:
   push:
+    # Branches only: a version tag is built by release.yml, which calls this workflow.
+    branches: ["**"]
     paths-ignore:
       - "documents/**"
       - "**/*.md"
@@ -16,9 +18,15 @@ on:
       - "documents/**"
       - "**/*.md"
   workflow_dispatch:
+  workflow_call:
+
+# Nothing here needs more than reading the repository. (release.yml gives write access to its
+# release job only.)
+permissions:
+  contents: read
 
 concurrency:
-  group: ci-${{ github.event_name }}-${{ github.ref }}
+  group: ci-${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'push' }}
 
 env:
@@ -28,7 +36,7 @@ jobs:
   linux:
     runs-on: ubuntu-24.04
     steps:
-    - uses: actions/checkout@v6
+    - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
       with:
         submodules: recursive
 
@@ -61,7 +69,7 @@ jobs:
           libxrandr-dev libxss-dev libxtst-dev python3-tk desktop-file-utils appstream curl xvfb
 
     - name: Cache CMake build
-      uses: hendrikmuhs/ccache-action@v1.2.21
+      uses: hendrikmuhs/ccache-action@1bbbcda0748b3e340dee71a314fa68ffcbd6df79 # v1.2.21
       env:
         cache-name: ${{ runner.os }}-nhl24-cache-cmake-build
       with:
@@ -108,7 +116,7 @@ jobs:
         echo "archive=$archive" >> "$GITHUB_OUTPUT"
 
     - name: Upload Linux artifact
-      uses: actions/upload-artifact@v7
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
       with:
         name: nhl24-pc-ubuntu-24.04-x64-${{ steps.vars.outputs.date }}-${{ steps.vars.outputs.shorthash }}
         path: ${{ steps.package.outputs.archive }}
@@ -117,7 +125,7 @@ jobs:
       id: appimage
       run: |
         version=$(sed -n 's/^#define NHLPORT_VERSION "\([^"]*\)"/\1/p' src/common/port_version.h)
-        image="${{ github.workspace }}/NHL24-PC-v${version}-x86_64.AppImage"
+        image="${{ github.workspace }}/nhl24-pc-online-v${version}-linux.AppImage"
         NHL24_SOURCE_URL="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}" \
           ./docs/linux/make-linux-appimage.sh "${{ github.workspace }}/build/nhl24" "$image"
         echo "image=$image" >> "$GITHUB_OUTPUT"
@@ -160,10 +168,11 @@ jobs:
         ! grep -q 'not found' "$scratch/tkinter-ldd.txt"
 
     - name: Upload AppImage artifact
-      uses: actions/upload-artifact@v7
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
       with:
-        name: nhl24-pc-appimage-x86_64-${{ steps.vars.outputs.date }}-${{ steps.vars.outputs.shorthash }}
+        name: nhl24-pc-online-linux-appimage
         path: ${{ steps.appimage.outputs.image }}
+        if-no-files-found: error
 
   windows:
     runs-on: windows-2022
@@ -173,7 +182,7 @@ jobs:
     env:
       CCACHE_SLOPPINESS: pch_defines,time_macros,include_file_mtime,include_file_ctime
     steps:
-    - uses: actions/checkout@v6
+    - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
       with:
         submodules: recursive
 
@@ -184,13 +193,36 @@ jobs:
         echo "date=$(date +'%Y-%m-%d')" >> $GITHUB_OUTPUT
         echo "shorthash=$(git rev-parse --short HEAD)" >> $GITHUB_OUTPUT
 
+    # The cache only makes builds faster: if it cannot be set up, the build runs without it.
+    # (The ccache action unpacks its download with unzip, which a newer runner image's Git bash
+    # no longer has, 2026-12-11.)
+    - name: Make unzip available to the ccache action
+      continue-on-error: true
+      shell: pwsh
+      run: |
+        if (-not (Get-Command unzip -ErrorAction SilentlyContinue)) {
+          choco install unzip -y --no-progress
+        }
+
     - name: Cache CMake Build
-      uses: hendrikmuhs/ccache-action@v1.2.21
+      id: ccache
+      continue-on-error: true
+      uses: hendrikmuhs/ccache-action@1bbbcda0748b3e340dee71a314fa68ffcbd6df79 # v1.2.21
       env:
           cache-name: ${{ runner.os }}-nhl24-cache-cmake-build
       with:
         append-timestamp: false
         key: ${{ env.cache-name }}-${{ hashFiles('**/CMakeLists.txt', 'cmake/**') }}
+
+    - name: Find ccache
+      shell: pwsh
+      run: |
+        if (Get-Command ccache -ErrorAction SilentlyContinue) {
+          "CCACHE_LAUNCHER=ccache" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+        } else {
+          Write-Host "::warning::ccache is not available; building without the compiler cache"
+          "CCACHE_LAUNCHER=" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+        }
 
     # Same toolchain as the release builds: Visual Studio 2022 with its own clang-cl. The LLVM
     # preinstalled on a runner can be older than its MSVC STL accepts (error STL1000), and the
@@ -212,7 +244,7 @@ jobs:
       env:
         CFLAGS: -Xclang -fno-pch-timestamp
         CXXFLAGS: -Xclang -fno-pch-timestamp
-      run: cmake --fresh -G Ninja -B ${{github.workspace}}/build -DCMAKE_BUILD_TYPE=${{env.BUILD_TYPE}} -DCMAKE_INTERPROCEDURAL_OPTIMIZATION_RELEASE=ON -DCMAKE_C_COMPILER="$env:CLANG_CL" -DCMAKE_CXX_COMPILER="$env:CLANG_CL" -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
+      run: cmake --fresh -G Ninja -B ${{github.workspace}}/build -DCMAKE_BUILD_TYPE=${{env.BUILD_TYPE}} -DCMAKE_INTERPROCEDURAL_OPTIMIZATION_RELEASE=ON -DCMAKE_C_COMPILER="$env:CLANG_CL" -DCMAKE_CXX_COMPILER="$env:CLANG_CL" "-DCMAKE_C_COMPILER_LAUNCHER=$env:CCACHE_LAUNCHER" "-DCMAKE_CXX_COMPILER_LAUNCHER=$env:CCACHE_LAUNCHER"
 
     - name: Build nhl24.exe
       run: cmake --build ${{github.workspace}}/build --config ${{env.BUILD_TYPE}} --parallel $env:NUMBER_OF_PROCESSORS
@@ -220,13 +252,70 @@ jobs:
     - name: Build launcher.exe
       run: powershell -NoProfile -ExecutionPolicy Bypass -File launcher\build_launcher.ps1 -Out ${{github.workspace}}\build
 
-    - name: Upload artifact
-      uses: actions/upload-artifact@v7
+    # The ready-to-run package (tools/make_release.ps1 makes build\nhl24-pc-online-v<version>-windows.zip):
+    # launcher, game binary, Visual C++ runtime, default settings, licence and a pointer to the exact
+    # source. It must work when unpacked into an empty folder. No game files, saves, logs, keys or
+    # personal settings. SOURCE.txt is written first so the zip carries it.
+    - name: Package release zip
+      id: zip
+      shell: pwsh
+      run: |
+        $version = (Select-String -Path src/common/port_version.h -Pattern '^#define NHLPORT_VERSION "([^"]+)"').Matches[0].Groups[1].Value
+        $sub = (git submodule status) -join "`n"
+        $source = Join-Path $env:RUNNER_TEMP 'SOURCE.txt'
+        @(
+          "NHL24 PC $version (online play)",
+          "Source code for exactly this build (GPL-2.0-or-later):",
+          "  repository: $env:GITHUB_SERVER_URL/$env:GITHUB_REPOSITORY",
+          "  commit:     $env:GITHUB_SHA",
+          "  browse:     $env:GITHUB_SERVER_URL/$env:GITHUB_REPOSITORY/tree/$env:GITHUB_SHA",
+          "Third-party code is included as git submodules of that commit (revision, path):",
+          $sub
+        ) | Out-File -Encoding utf8 $source
+        & powershell -NoProfile -ExecutionPolicy Bypass -File tools\make_release.ps1 -Build "$env:GITHUB_WORKSPACE\build" -Extra $source
+        if ($LASTEXITCODE -ne 0) { throw "make_release.ps1 failed ($LASTEXITCODE)" }
+        $zip = Join-Path $env:GITHUB_WORKSPACE "build\nhl24-pc-online-v$version-windows.zip"
+        if (-not (Test-Path $zip)) { throw "the zip was not made: $zip" }
+        # Look inside the finished zip: what must be in it, and what must never be.
+        $dir = Join-Path $env:RUNNER_TEMP 'unzipped'
+        Expand-Archive -Path $zip -DestinationPath $dir
+        $need = 'launcher.exe','nhl24.exe','msvcp140.dll','msvcp140_atomic_wait.dll','vcruntime140.dll','vcruntime140_1.dll',
+                'background.png','btn.png','ps4_pad.png','README.txt','LICENSE.txt','SOURCE.txt',
+                'user/patches/nhl24.xml','defaults/config.json','defaults/input_config/default.ini','defaults/input_config/global.ini'
+        $missing = $need | Where-Object { -not (Test-Path (Join-Path $dir $_)) }
+        if ($missing) { throw "missing in the zip: $($missing -join ', ')" }
+        $files = Get-ChildItem $dir -Recurse -File
+        $bad = $files | Where-Object {
+          $rel = $_.FullName.Substring($dir.Length)
+          $rel -match '[\\/](game|savedata|log|shaders|addcont)[\\/]' -or
+          $_.Extension -in '.db','.sqlite','.pem','.key','.pfx','.log','.pkg' -or $_.Name -match '^account.*\.json$' }
+        if ($bad) { throw "files that must not ship: $($bad.FullName -join ', ')" }
+        $personal = $files | Where-Object { $_.Extension -in '.json','.ini','.xml','.txt' } |
+          Select-String -Pattern 'C:\\Users\\|/home/|runneradmin' -List
+        if ($personal) { throw "personal or build-machine paths in: $($personal.Path -join ', ')" }
+        $files | Sort-Object FullName | ForEach-Object { '{0,12:N0}  {1}' -f $_.Length, $_.FullName.Substring($dir.Length + 1) }
+        "zip=$zip" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+        "unzipped=$dir" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+
+    # Start the packaged exe from the unpacked folder. A missing DLL is what a player would hit, so
+    # that fails the job. Anything else (the runner has no GPU) is only a warning. The runner has a
+    # system copy of the VC runtime, so this does not prove the bundled DLLs are enough; the file
+    # list above does.
+    - name: Start the packaged exe
+      shell: pwsh
+      run: |
+        Push-Location "${{ steps.zip.outputs.unzipped }}"
+        $p = Start-Process -FilePath .\nhl24.exe -ArgumentList '--help' -PassThru -NoNewWindow
+        if (-not $p.WaitForExit(90000)) { $p.Kill(); Write-Host "::warning::nhl24.exe --help did not finish in 90 s"; exit 0 }
+        $code = $p.ExitCode
+        Write-Host "nhl24.exe --help exit code $code (0x$('{0:X8}' -f $code))"
+        # 0xC0000135 = DLL not found, 0xC0000139 = entry point not found, 0xC000007B = bad image
+        if ($code -in -1073741515, -1073741511, -1073741701) { throw "the exe cannot load: a DLL is missing or wrong" }
+        if ($code -ne 0) { Write-Host "::warning::nhl24.exe --help exited with $code" }
+
+    - name: Upload release zip
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
       with:
-        name: nhl24-pc-win64-${{ steps.vars.outputs.date }}-${{ steps.vars.outputs.shorthash }}
-        path: |
-          ${{github.workspace}}/build/nhl24.exe
-          ${{github.workspace}}/build/launcher.exe
-          ${{github.workspace}}/build/background.png
-          ${{github.workspace}}/build/btn.png
-          ${{github.workspace}}/build/ps4_pad.png
+        name: nhl24-pc-online-windows-zip
+        path: ${{ steps.zip.outputs.zip }}
+        if-no-files-found: error

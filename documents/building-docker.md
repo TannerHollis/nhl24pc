@@ -5,6 +5,8 @@ SPDX-License-Identifier: GPL-2.0-or-later
 
 # Building shadPS4 with Docker and VSCode Support
 
+> This is shadPS4's own guide, kept for reference. To build NHL24 PC, see the [README](../README.md#build).
+
 This guide explains how to build **shadPS4** using Docker while keeping full compatibility with **VSCode** development.
 
 ---

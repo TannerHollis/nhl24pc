@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Copyright 2026 nhl24pc contributors
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #pragma once
@@ -8,11 +9,23 @@
 
 namespace Libraries::Net::Trace {
 
-/// nhlport: NHLPORT_NET_TRACE=1. The game is told the network cable is in, every host name it
-/// looks up is answered with the stand-in's address (this PC by default), connections and
-/// datagrams to anywhere but this PC and the stand-in are refused, and all of it is written to <user>/log/nhl24_net_trace.log. Nothing
-/// leaves the machine, except to the stand-in machine NHLPORT_SERVER names (ServerAddress()).
+/// nhlport: online mode. The game is told the network cable is in, every host name it looks up is
+/// answered with the game server's address, and connections and datagrams to anywhere but this PC
+/// and that server are refused. Decided once, at start:
+///  - the player's own choice: Settings > Network, "Play online" with a server saved
+///    (PortAccount::PlayOnlineAtStart());
+///  - NHLPORT_NET_TRACE=1 for the test harness and fault finding, which also sends traffic to a
+///    stand-in on this PC until a server is known (NHLPORT_SERVER or a sign-in) and turns on
+///    Logging(). NHLPORT_NET_TRACE=0 keeps the game offline whatever the setting says.
 bool Enabled();
+
+/// NHLPORT_NET_TRACE=1 only: everything the game does on the network is also written to
+/// <user>/log/nhl24_net_trace.log, with the contents of what it sends. Never on for players.
+bool Logging();
+
+/// False in a player's online mode until a sign-in names the server: name lookups and web requests
+/// then fail at once, as with no internet. Always true under NHLPORT_NET_TRACE=1.
+bool ServerKnown();
 
 /// nhlport: NHLPORT_TRACE_PLAYER=N (default 1) picks which stand-in identity this copy signs in
 /// as, so two copies can be matched against each other. Player 1 keeps the original placeholder
@@ -27,7 +40,7 @@ u16 HostPortFor(u16 port);
 u64 PlaceholderAccountId(s32 user_id);
 s32 PlaceholderUserId(u64 account_id);
 
-/// Appends one timestamped line to the trace file (no-op unless enabled).
+/// Appends one timestamped line to the trace file (no-op unless Logging()).
 void Note(const std::string& line);
 
 /// Same, but a given line is written only the first time and then counted.

@@ -25,6 +25,7 @@
 #include "core/file_format/pkg_extract.h"
 #include "core/file_sys/fs.h"
 #include "core/ipc/ipc.h"
+#include "core/libraries/np/port_account.h"
 #include "core/user_settings.h"
 #include "emulator.h"
 #include "imgui/big_picture/big_picture.h"
@@ -36,6 +37,8 @@
 #endif
 
 int main(int argc, char* argv[]) {
+    PortAccount::FinishRestart();
+
 #ifdef _WIN32
     SetConsoleOutputCP(CP_UTF8);
 #endif
@@ -212,6 +215,14 @@ int main(int argc, char* argv[]) {
 
     // Load configurations
     EmulatorSettings.Load();
+    if (!PortAccount::BackUpSavesBeforeOnline()) {
+        SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, NHLPORT_TITLE,
+                                 "Your saves couldn't be backed up before playing online, so the "
+                                 "game didn't start.\n\nMake sure there's free disk space, then "
+                                 "try again.",
+                                 nullptr);
+        return -1;
+    }
     UserSettings.Load();
 
     if (bigPicture) {
@@ -251,6 +262,9 @@ int main(int argc, char* argv[]) {
         }
     }
 
+    // nhlport: the remembered account's settings, before anything reads them; a flag still wins.
+    EmulatorSettings.UsePanelSettingsOf(PortAccount::SettingsOwner());
+
     // ---- Apply flags ----
     if (patchFile)
         MemoryPatcher::patch_file = *patchFile;
@@ -271,6 +285,8 @@ int main(int argc, char* argv[]) {
 
     if (showFps)
         EmulatorSettings.SetShowFpsCounter(true);
+
+    EmulatorSettings.MarkPanelSettingsSaved(); // flags count for this run only
 
     if (configClean)
         EmulatorSettings.SetConfigMode(ConfigMode::Clean);

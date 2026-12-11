@@ -37,6 +37,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdlib>
+#include <utility>
 #include <map>
 #include <optional>
 #include "input/input_handler.h"
@@ -52,6 +53,34 @@ static bool show_simple_fps = false;
 static bool visibility_toggled = false;
 static float fps_anchor_width = FLT_MAX;
 static bool show_quit_window = false;
+
+// What this run started with, for the "restart to use it" notes.
+static u32 start_width = 0;
+static u32 start_height = 0;
+static s32 start_gpu_id = -1;
+
+// FSR and gamma are used by the presenter; the settings keep the choice.
+static void KeepFsrChoice() {
+    const auto& fsr = presenter->GetFsrSettingsRef();
+    EmulatorSettings.SetFsrEnabled(fsr.enable);
+    EmulatorSettings.SetRcasEnabled(fsr.use_rcas);
+    EmulatorSettings.SetRcasAttenuation(static_cast<int>(std::lround(fsr.rcas_attenuation * 1000)));
+}
+
+static void DrawGammaSlider() {
+    float gamma = presenter->GetPPSettingsRef().gamma;
+    if (SliderFloat("Gamma", &gamma, 0.1f, 2.0f, "%.2f")) {
+        EmulatorSettings.SetOverlayGamma(static_cast<int>(std::lround(gamma * 100)));
+        presenter->ApplyGamma();
+    }
+    if (EmulatorSettings.GetOverlayGamma() > 0) {
+        SameLine();
+        if (SmallButton("Reset##gamma")) {
+            EmulatorSettings.SetOverlayGamma(0); // back to what the game asks for
+            presenter->ApplyGamma();
+        }
+    }
+}
 
 static bool show_volume = false;
 static float volume_start_time;
@@ -113,24 +142,27 @@ void L::DrawMenuBar() {
             ImGui::EndMenu();
         }
         if (BeginMenu("Display")) {
-            auto& pp_settings = presenter->GetPPSettingsRef();
             if (BeginMenu("Brightness")) {
-                SliderFloat("Gamma", &pp_settings.gamma, 0.1f, 2.0f);
+                DrawGammaSlider();
                 ImGui::EndMenu();
             }
             if (BeginMenu("FSR")) {
                 auto& fsr = presenter->GetFsrSettingsRef();
-                Checkbox("FSR Enabled", &fsr.enable);
+                bool changed = Checkbox("FSR Enabled", &fsr.enable);
                 BeginDisabled(!fsr.enable);
                 {
-                    Checkbox("RCAS", &fsr.use_rcas);
+                    changed |= Checkbox("RCAS", &fsr.use_rcas);
                     BeginDisabled(!fsr.use_rcas);
                     {
-                        SliderFloat("RCAS Attenuation", &fsr.rcas_attenuation, 0.0, 3.0);
+                        changed |=
+                            SliderFloat("RCAS Attenuation", &fsr.rcas_attenuation, 0.0, 3.0);
                     }
                     EndDisabled();
                 }
                 EndDisabled();
+                if (changed) {
+                    KeepFsrChoice();
+                }
 
                 if (Button("Save")) {
                     EmulatorSettings.SetFsrEnabled(fsr.enable);
@@ -350,6 +382,9 @@ static void LoadSettings(const char* line) {
 void L::SetupSettings() {
     frame_graph.is_open = true;
     show_simple_fps = EmulatorSettings.IsShowFpsCounter();
+    start_width = EmulatorSettings.GetInternalScreenWidth();
+    start_height = EmulatorSettings.GetInternalScreenHeight();
+    start_gpu_id = EmulatorSettings.GetGpuId();
 
     using SettingLoader = void (*)(const char*);
 
@@ -422,6 +457,8 @@ bool show_perf_panel = [] {
     return v && *v == '1';
 }();
 
+bool select_network_tab = false; // the account page asked for the Network tab
+
 struct PerfReadout {
     using Clock = std::chrono::steady_clock;
     static constexpr int Window = 300; // game frames, about five seconds at 60 fps
@@ -491,9 +528,11 @@ constexpr std::array<const char*, 3> present_mode_labels = {
 
 // ---- Tabs of the Performance / settings panel (Home) ----
 
+bool settings_save_failed = false;
+
 void DrawRestartNote(bool changed) {
     if (changed) {
-        TextColored(ImVec4(1.0f, 0.8f, 0.2f, 1.0f), "Save, then restart the game to use it.");
+        TextColored(ImVec4(1.0f, 0.8f, 0.2f, 1.0f), "Saved. Restart the game to use it.");
     }
 }
 
@@ -536,16 +575,18 @@ void DrawGraphicsTab() {
     TextDisabled("On: even 30 fps there, like the console. Off: 60 fps with occasional hitches.");
 
     auto& fsr = presenter->GetFsrSettingsRef();
-    Checkbox("FSR upscaling", &fsr.enable);
+    bool fsr_changed = Checkbox("FSR upscaling", &fsr.enable);
     BeginDisabled(!fsr.enable);
-    Checkbox("FSR sharpening (RCAS)", &fsr.use_rcas);
+    fsr_changed |= Checkbox("FSR sharpening (RCAS)", &fsr.use_rcas);
     BeginDisabled(!fsr.use_rcas);
-    SliderFloat("Sharpening attenuation", &fsr.rcas_attenuation, 0.0f, 3.0f, "%.2f");
+    fsr_changed |= SliderFloat("Sharpening attenuation", &fsr.rcas_attenuation, 0.0f, 3.0f, "%.2f");
     EndDisabled();
     EndDisabled();
+    if (fsr_changed) {
+        KeepFsrChoice();
+    }
 
-    auto& pp = presenter->GetPPSettingsRef();
-    SliderFloat("Gamma", &pp.gamma, 0.1f, 2.0f, "%.2f");
+    DrawGammaSlider();
 
     const std::string current_mode = EmulatorSettings.GetPresentMode();
     int mode_index = 0;
@@ -603,34 +644,27 @@ void DrawGraphicsTab() {
     SeparatorText("Applies after restarting the game");
     const u32 cur_w = EmulatorSettings.GetInternalScreenWidth();
     const u32 cur_h = EmulatorSettings.GetInternalScreenHeight();
-    static int res_index = -1;
-    static u32 start_w = cur_w;
-    static u32 start_h = cur_h;
-    if (res_index < 0) {
-        res_index = 0;
-        for (int i = 0; i < int(resolution_choices.size()); ++i) {
-            if (resolution_choices[i].width == cur_w && resolution_choices[i].height == cur_h) {
-                res_index = i;
-            }
+    int res_index = 0;
+    for (int i = 0; i < int(resolution_choices.size()); ++i) {
+        if (resolution_choices[i].width == cur_w && resolution_choices[i].height == cur_h) {
+            res_index = i;
         }
     }
     if (BeginCombo("Internal resolution", resolution_choices[res_index].label)) {
         for (int i = 0; i < int(resolution_choices.size()); ++i) {
             if (Selectable(resolution_choices[i].label, i == res_index)) {
-                res_index = i;
                 EmulatorSettings.SetInternalScreenWidth(resolution_choices[i].width);
                 EmulatorSettings.SetInternalScreenHeight(resolution_choices[i].height);
             }
         }
         EndCombo();
     }
-    Text("Running at %u x %u.", start_w, start_h);
-    DrawRestartNote(cur_w != start_w || cur_h != start_h);
+    Text("Running at %u x %u.", start_width, start_height);
+    DrawRestartNote(cur_w != start_width || cur_h != start_height);
 
     // GPU (Vulkan physical device). The list and the running one are read once.
     static std::vector<std::string> gpu_names;
     static int running_gpu = -1;
-    static const s32 start_gpu_id = EmulatorSettings.GetGpuId();
     if (gpu_names.empty()) {
         const auto& instance = presenter->GetInstance();
         const auto devices = instance.GetPhysicalDevices();
@@ -721,7 +755,7 @@ void DrawAudioTab() {
     } else {
         devices_stale = true;
     }
-    TextDisabled("Switches at once. Save as default to keep it after a restart.");
+    TextDisabled("Switches at once.");
 }
 
 void DrawAccountTab() {
@@ -1167,7 +1201,112 @@ void DrawNetworkOverlay() {
     End();
 }
 
+// Where online play goes and whether it is on (PortAccount, saved in account.json at once).
+void DrawOnlineServer() {
+    static char address[256];
+    static std::string shown; // the saved address the field was last filled from
+    static std::string problem;
+    static bool first = true;
+    const ImVec4 amber(1.0f, 0.8f, 0.2f, 1.0f);
+    const ImVec4 red(1.0f, 0.45f, 0.35f, 1.0f);
+
+    auto o = PortAccount::GetOnlineSettings();
+    const auto fill = [&] {
+        shown = o.server;
+        std::snprintf(address, sizeof(address), "%s", o.server.c_str());
+    };
+    if (first || (o.server != shown && shown == address)) {
+        first = false;
+        fill();
+    }
+    const auto save_address = [&] {
+        problem = PortAccount::SetOnlineServer(address);
+        if (problem.empty()) {
+            o = PortAccount::GetOnlineSettings();
+            fill();
+        }
+    };
+
+    SeparatorText("Online server");
+    BeginDisabled(o.signed_in || o.busy);
+    SetNextItemWidth(260.0f);
+    if (InputTextWithHint("##server_address", "IP address or name from the server's owner",
+                          address, sizeof(address), ImGuiInputTextFlags_EnterReturnsTrue)) {
+        save_address();
+    }
+    if (IsItemEdited()) {
+        problem.clear();
+    }
+    const bool unsaved = o.server != address;
+    SameLine();
+    BeginDisabled(!unsaved);
+    if (Button("Save address")) {
+        save_address();
+    }
+    EndDisabled();
+    EndDisabled();
+    if (o.signed_in) {
+        TextDisabled("Sign out on the account page to change the server.");
+    } else if (!problem.empty()) {
+        PushStyleColor(ImGuiCol_Text, red);
+        TextWrapped("%s", problem.c_str());
+        PopStyleColor();
+    } else if (unsaved) {
+        TextDisabled("Not saved yet. Press Enter or Save address.");
+    } else if (o.server.empty()) {
+        TextDisabled("No server. Add :port only if the owner gave you one.");
+    } else {
+        TextDisabled("Saved.");
+    }
+
+    bool online = o.play_online;
+    if (Checkbox("Play online", &online)) {
+        // Ticked with an address typed but not saved yet: save it first.
+        if (online && o.server != address && !o.signed_in && !o.busy) {
+            save_address();
+        } else {
+            problem.clear();
+        }
+        if (problem.empty()) {
+            problem = PortAccount::SetPlayOnline(online);
+        }
+        o = PortAccount::GetOnlineSettings();
+    }
+    if (o.from_env) {
+        TextDisabled("This run is %s because NHLPORT_NET_TRACE is set.",
+                     o.online_now ? "online" : "offline");
+    }
+    if (!o.env_server.empty()) {
+        TextDisabled("This run uses %s, set by an environment variable.", o.env_server.c_str());
+    }
+    static bool restart_failed = false;
+    if (o.restart_needed) {
+        PushStyleColor(ImGuiCol_Text, amber);
+        TextWrapped("%s", o.online_now
+                              ? "The game is online until you restart it."
+                              : "Restart the game to go online. A sign-in page opens then.");
+        PopStyleColor();
+        if (o.can_restart) {
+            if (Button("Restart the game now")) {
+                restart_failed = !PortAccount::RestartForOnlineSetting();
+            }
+            SameLine();
+            TextDisabled("Finish and save what you are playing first.");
+        } else {
+            TextDisabled("Close the game and start it again.");
+        }
+        if (restart_failed) {
+            TextColored(red, "It could not restart by itself. Close it and start it again.");
+        }
+    } else if (!o.from_env) {
+        TextDisabled(o.online_now ? "The game is in online mode. Sign in on the Account tab."
+                                  : "Off: the game plays offline and contacts no server.");
+    }
+}
+
 void DrawNetworkTab() {
+    DrawOnlineServer();
+
     SeparatorText("Overlay (applies immediately)");
     bool show = EmulatorSettings.IsShowNetworkOverlay();
     if (Checkbox("Show network statistics during games", &show)) {
@@ -1250,7 +1389,9 @@ void DrawPerformancePanel() {
             DrawAccountTab();
             EndTabItem();
         }
-        if (BeginTabItem("Network")) {
+        if (BeginTabItem("Network", nullptr,
+                         std::exchange(select_network_tab, false) ? ImGuiTabItemFlags_SetSelected
+                                                                  : ImGuiTabItemFlags_None)) {
             DrawNetworkTab();
             EndTabItem();
         }
@@ -1261,25 +1402,69 @@ void DrawPerformancePanel() {
         EndTabBar();
     }
 
-    // ---- Save (all tabs) ----
+    // ---- Saving (all tabs) ----
     Separator();
-    static float saved_at = -10.0f;
-    static bool save_ok = true;
-    if (Button("Save as default")) {
-        auto& fsr = presenter->GetFsrSettingsRef();
-        EmulatorSettings.SetFsrEnabled(fsr.enable);
-        EmulatorSettings.SetRcasEnabled(fsr.use_rcas);
-        EmulatorSettings.SetRcasAttenuation(static_cast<int>(fsr.rcas_attenuation * 1000));
-        save_ok = EmulatorSettings.Save();
-        saved_at = static_cast<float>(GetTime());
-    }
-    SameLine();
-    if (GetTime() - saved_at < 3.0f) {
-        TextUnformatted(save_ok ? "Saved." : "Could not save the settings file.");
+    if (settings_save_failed) {
+        TextColored(ImVec4(1.0f, 0.5f, 0.4f, 1.0f), "Could not save the settings file; retrying.");
+    } else if (const auto owner = EmulatorSettings.PanelSettingsAccount(); owner.empty()) {
+        TextDisabled("Changes save as you make them, for this PC. Autopilot is never saved.");
     } else {
-        TextDisabled("Changes last until you quit unless saved.");
+        TextDisabled("Changes save as you make them, for %s. Autopilot is never saved.",
+                     owner.c_str());
     }
     End();
+}
+
+// Puts the settings an account switch brought into effect. Mute, volume and the 30 fps choice are
+// read all the time; resolution and graphics card wait for the next start.
+void ApplySwitchedSettings(const nlohmann::json& before, const nlohmann::json& now) {
+    const auto changed = [&](const char* key) { return before[key] != now[key]; };
+    presenter->ApplyFsrSettings();
+    presenter->ApplyGamma();
+    if (changed("show_fps_counter")) {
+        show_simple_fps = EmulatorSettings.IsShowFpsCounter();
+        visibility_toggled = true;
+    }
+    if (changed("present_mode")) {
+        presenter->RequestPresentModeReload();
+    }
+    if (changed("sdl_main_output_device") &&
+        EmulatorSettings.GetAudioBackend() == AudioBackend::SDL) {
+        Libraries::AudioOut::ReopenSdlOutputDevices();
+    }
+    const auto push = [](u32 type) {
+        SDL_Event event;
+        SDL_memset(&event, 0, sizeof(event));
+        event.type = type;
+        SDL_PushEvent(&event);
+    };
+    if (changed("full_screen")) {
+        push(SDL_EVENT_TOGGLE_FULLSCREEN);
+    }
+    if (changed("full_screen_display")) {
+        push(SDL_EVENT_APPLY_FULLSCREEN_DISPLAY);
+    }
+}
+
+// Once per frame, panel open or not: hotkeys change settings too.
+void KeepSettings() {
+    static double next_owner_check = 0.0;
+    static double next_save_try = 0.0;
+    const double now = GetTime();
+    const bool dragging = IsAnyItemActive(); // a slider saves when it is let go
+    if (now >= next_save_try && !dragging && EmulatorSettings.PanelSettingsChanged()) {
+        settings_save_failed = !EmulatorSettings.SavePanelSettings();
+        next_save_try = settings_save_failed ? now + 2.0 : 0.0;
+    }
+    if (now >= next_owner_check && !dragging) {
+        next_owner_check = now + 0.25;
+        if (const auto owner = PortAccount::SettingsOwner();
+            owner != EmulatorSettings.PanelSettingsAccount()) {
+            const auto before = EmulatorSettings.PanelSettings();
+            EmulatorSettings.UsePanelSettingsOf(owner);
+            ApplySwitchedSettings(before, EmulatorSettings.PanelSettings());
+        }
+    }
 }
 } // namespace
 
@@ -1289,6 +1474,7 @@ static bool PerfPanelOpen() {
 
 void L::Draw() {
     const auto io = GetIO();
+    KeepSettings();
     PushID("DevtoolsLayer");
 
     if (!DebugState.IsGuestThreadsPaused()) {
@@ -1356,8 +1542,13 @@ void L::Draw() {
         DrawNetworkOverlay();
     }
 
-    if (IsKeyPressed(ImGuiKey_Home, false)) {
+    // Home also moves to the start of a text field: not a close key while typing in one.
+    if (IsKeyPressed(ImGuiKey_Home, false) && !io.WantTextInput) {
         show_perf_panel ^= true;
+    }
+    if (PortAccount::TakeNetworkTabRequest()) {
+        show_perf_panel = true;
+        select_network_tab = true;
     }
     if (show_perf_panel) {
         DrawPerformancePanel();
@@ -1443,6 +1634,7 @@ void TextCentered(const std::string& text) {
 
 void ToggleSimpleFps() {
     show_simple_fps = !show_simple_fps;
+    EmulatorSettings.SetShowFpsCounter(show_simple_fps);
     visibility_toggled = true;
 }
 

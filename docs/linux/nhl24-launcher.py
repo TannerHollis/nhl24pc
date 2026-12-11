@@ -21,7 +21,7 @@ except ImportError:
 
 SCRIPT_ROOT = core.ROOT
 AUTHOR = 'HajDEO'
-CHANNEL_URL = 'https://github.com/HajDEO/nhl24pc'
+CHANNEL_URL = 'https://github.com/TannerHollis/nhl24pc'
 DONATE = [('Ko-fi', 'https://ko-fi.com/hajdeo')]
 LAYOUT_W, LAYOUT_H = 1080, 620
 

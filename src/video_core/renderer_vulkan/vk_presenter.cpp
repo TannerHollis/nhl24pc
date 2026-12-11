@@ -487,10 +487,8 @@ Presenter::Presenter(Frontend::WindowSDL& window_, AmdGpu::Liverpool* liverpool_
         free_queue.push(&frame);
     }
 
-    fsr_settings.enable = EmulatorSettings.IsFsrEnabled();
-    fsr_settings.use_rcas = EmulatorSettings.IsRcasEnabled();
-    fsr_settings.rcas_attenuation =
-        static_cast<float>(EmulatorSettings.GetRcasAttenuation() / 1000.f);
+    ApplyFsrSettings();
+    ApplyGamma();
 
     fsr_pass.Create(device, instance.GetAllocator(), num_images);
     pp_pass.Create(device, swapchain.GetSurfaceFormat().format);
@@ -509,6 +507,18 @@ Presenter::Presenter(Frontend::WindowSDL& window_, AmdGpu::Liverpool* liverpool_
     });
     Diag::SetHostCacheProbe([this] { return texture_cache.GetDiagUsage(); });
     Diag::SetGpuRefreshProbe([this] { draw_scheduler.GetWorkSemaphore()->Refresh(); });
+}
+
+void Presenter::ApplyFsrSettings() {
+    fsr_settings.enable = EmulatorSettings.IsFsrEnabled();
+    fsr_settings.use_rcas = EmulatorSettings.IsRcasEnabled();
+    fsr_settings.rcas_attenuation =
+        static_cast<float>(EmulatorSettings.GetRcasAttenuation() / 1000.f);
+}
+
+void Presenter::ApplyGamma() {
+    const int chosen = EmulatorSettings.GetOverlayGamma();
+    pp_settings.gamma = chosen > 0 ? std::clamp(chosen, 10, 200) / 100.0f : game_gamma;
 }
 
 Presenter::~Presenter() {

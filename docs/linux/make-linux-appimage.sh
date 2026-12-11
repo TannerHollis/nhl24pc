@@ -9,7 +9,7 @@ if [ -d "$BIN" ]; then
 fi
 VERSION=$(sed -n 's/^#define NHLPORT_VERSION "\([^"]*\)"/\1/p' "$REPO/src/common/port_version.h")
 [ -n "$VERSION" ] || { echo "could not read NHLPORT_VERSION" >&2; exit 1; }
-OUT=${2:-"$PWD/NHL24-PC-v${VERSION}-x86_64.AppImage"}
+OUT=${2:-"$PWD/nhl24-pc-online-v${VERSION}-linux.AppImage"}
 case $OUT in
     /*) ;;
     *) OUT=$PWD/$OUT ;;
@@ -72,11 +72,8 @@ install -m644 "$HERE/LINUX.md" "$HERE/LINUX_RU.md" "$REPO/LICENSE" \
 install -m644 "$HERE/LINUX.md" "$HERE/LINUX_RU.md" "$APPDIR/usr/share/nhl24pc/"
 printf '%s\n' "$VERSION" > "$APPDIR/usr/lib/nhl24pc/VERSION"
 COMMIT=$(git -C "$REPO" rev-parse HEAD 2>/dev/null || echo unknown)
-SOURCE_REPOSITORY=${NHL24_SOURCE_URL:-}
-if [ -z "$SOURCE_REPOSITORY" ]; then
-    SOURCE_REPOSITORY=$(git -C "$REPO" remote get-url origin 2>/dev/null || true)
-fi
-SOURCE_REPOSITORY=${SOURCE_REPOSITORY:-https://github.com/HajDEO/nhl24pc}
+# Not git's "origin": in our checkouts that is the upstream repository, not this build's source.
+SOURCE_REPOSITORY=${NHL24_SOURCE_URL:-https://github.com/TannerHollis/nhl24pc}
 GLIBC=unknown
 GLIBCXX=unknown
 if command -v objdump >/dev/null 2>&1; then

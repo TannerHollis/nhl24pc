@@ -1,4 +1,4 @@
-// SPDX-FileCopyrightText: Copyright 2026 shadPS4 Emulator Project
+// SPDX-FileCopyrightText: Copyright 2026 nhl24pc contributors
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 // Link probes between players: round trips, shared tables, peer expiry, slow-link reports.

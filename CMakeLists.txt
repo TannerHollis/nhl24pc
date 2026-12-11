@@ -221,8 +221,12 @@ set(EMULATOR_VERSION_MINOR "19")
 set(EMULATOR_VERSION_PATCH "1")
 
 # nhlport: the executable carries the port version (src/common/port_version.h), not the emulator one
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS src/common/port_version.h)
 file(STRINGS src/common/port_version.h NHLPORT_VERSION_LINE REGEX "#define NHLPORT_VERSION \"")
-string(REGEX MATCH "\"([0-9]+)\\.([0-9]+)\\.([0-9]+)([a-z]*)\"" NHLPORT_VERSION_MATCH "${NHLPORT_VERSION_LINE}")
+string(REGEX MATCH "\"([0-9]+)\\.([0-9]+)\\.([0-9]+)([a-z]*(-playtest\\.[0-9]+)?)\"" NHLPORT_VERSION_MATCH "${NHLPORT_VERSION_LINE}")
+if(NOT NHLPORT_VERSION_MATCH)
+    message(FATAL_ERROR "NHLPORT_VERSION in src/common/port_version.h must look like 1.2.3, 1.2.3a or 1.2.3-playtest.1")
+endif()
 set(NHLPORT_VERSION_MAJOR ${CMAKE_MATCH_1})
 set(NHLPORT_VERSION_MINOR ${CMAKE_MATCH_2})
 set(NHLPORT_VERSION_PATCH ${CMAKE_MATCH_3})

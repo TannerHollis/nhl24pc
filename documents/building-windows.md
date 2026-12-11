@@ -5,6 +5,8 @@ SPDX-License-Identifier: GPL-2.0-or-later
 
 # Build shadPS4 for Windows
 
+> This is shadPS4's own guide, kept for reference. To build NHL24 PC, see the [README](../README.md#build).
+
 This tutorial reads as if you have none of the prerequisites already installed. If you do, just ignore the steps regarding installation.
 > [!WARNING]
 > If you are trying to compile older builds for testing, do not provide the `--depth 1` flag in `git clone`.

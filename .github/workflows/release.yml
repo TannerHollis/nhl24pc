@@ -1,0 +1,141 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+#
+# Release: pushing a version tag builds the Windows zip and the Linux AppImage (build.yml) and puts
+# them in a DRAFT pre-release with SHA-256 checksums. Nothing is published by this workflow: a
+# person reads the draft and presses "Publish" on GitHub.
+#
+#   1. Set NHLPORT_VERSION in src/common/port_version.h (e.g. 0.10.0-playtest.1) and commit it.
+#   2. git tag online-v0.10.0-playtest.1 && git push origin online-v0.10.0-playtest.1
+#   3. Wait for this workflow, check the draft under Releases, publish it.
+#
+# The tag must be "online-v" + NHLPORT_VERSION, or the workflow stops before building. A version with a
+# "-" (0.10.0-playtest.1) becomes a pre-release.
+#
+# Safety: runs only on tag pushes (people with write access), never on pull requests, uses no
+# secrets, and only the last job may write (contents: write, to create the draft). Every action is
+# pinned to a commit.
+
+name: Release
+
+on:
+  push:
+    tags:
+      - "online-v[0-9]*"
+
+permissions: {}
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  check:
+    name: Check the tag
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    outputs:
+      version: ${{ steps.v.outputs.version }}
+      prerelease: ${{ steps.v.outputs.prerelease }}
+    steps:
+    - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      with:
+        persist-credentials: false
+    - id: v
+      env:
+        TAG: ${{ github.ref_name }}
+      run: |
+        version=$(sed -n 's/^#define NHLPORT_VERSION "\([^"]*\)"/\1/p' src/common/port_version.h)
+        if [ -z "$version" ]; then echo "::error::NHLPORT_VERSION not found in src/common/port_version.h"; exit 1; fi
+        if [ "$TAG" != "online-v$version" ]; then
+          echo "::error::tag $TAG does not match NHLPORT_VERSION $version (expected online-v$version)"
+          exit 1
+        fi
+        echo "version=$version" >> "$GITHUB_OUTPUT"
+        case "$version" in *-*) echo "prerelease=true" >> "$GITHUB_OUTPUT";; *) echo "prerelease=false" >> "$GITHUB_OUTPUT";; esac
+
+  build:
+    name: Build both platforms
+    needs: check
+    permissions:
+      contents: read
+    uses: ./.github/workflows/build.yml
+
+  draft:
+    name: Draft release
+    needs: [check, build]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      TAG: ${{ github.ref_name }}
+      VERSION: ${{ needs.check.outputs.version }}
+      PRERELEASE: ${{ needs.check.outputs.prerelease }}
+    steps:
+    - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      with:
+        persist-credentials: false
+
+    - name: Download the two builds
+      uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+      with:
+        pattern: nhl24-pc-online-*
+        path: dist
+        merge-multiple: true
+
+    - name: Check the files and write checksums
+      working-directory: dist
+      run: |
+        win="nhl24-pc-online-v${VERSION}-windows.zip"
+        lin="nhl24-pc-online-v${VERSION}-linux.AppImage"
+        for f in "$win" "$lin"; do
+          test -s "$f" || { echo "::error::missing or empty: $f"; exit 1; }
+        done
+        # An artifact download does not keep the executable bit; say so in the notes instead.
+        sha256sum "$win" "$lin" > SHA256SUMS.txt
+        sha256sum --check SHA256SUMS.txt
+        ls -l
+
+    - name: Write the release notes
+      run: |
+        {
+          echo "NHL24 PC ${VERSION} (online play). **Draft: not tested by a person yet.**"
+          echo
+          echo "You need your own copy of NHL 24 (PS4 package). No game files are included."
+          echo
+          echo "| File | For |"
+          echo "|---|---|"
+          echo "| \`nhl24-pc-online-v${VERSION}-windows.zip\` | Windows 10/11 x64: unpack into an empty folder, start \`launcher.exe\` |"
+          echo "| \`nhl24-pc-online-v${VERSION}-linux.AppImage\` | Linux x86-64: \`chmod +x\` it, then run it |"
+          echo "| \`SHA256SUMS.txt\` | checks that your download is intact: \`sha256sum --check SHA256SUMS.txt\` |"
+          echo
+          echo "### Source code (GPL-2.0-or-later)"
+          echo
+          echo "These files were built by this repository's GitHub Actions from exactly:"
+          echo
+          echo "- tag [\`${TAG}\`](${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/tree/${TAG})"
+          echo "- commit \`${GITHUB_SHA}\`"
+          echo "- source archive of that tag: ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/archive/refs/tags/${TAG}.tar.gz"
+          echo
+          echo "GitHub's source archive does not contain the third-party libraries (git submodules);"
+          echo "their exact revisions are listed in \`SOURCE.txt\` inside the Windows zip and are"
+          echo "fetched with \`git clone --recursive\`. Based on NHL24 PC by HajDEO"
+          echo "(https://github.com/HajDEO/nhl24pc), which is based on shadPS4."
+        } > notes.md
+        cat notes.md
+
+    - name: Create the draft pre-release
+      run: |
+        if gh release view "$TAG" >/dev/null 2>&1; then
+          echo "::error::a release for $TAG already exists; delete that draft first, then re-run"
+          exit 1
+        fi
+        flags=(--draft --verify-tag --title "NHL24 PC ${VERSION}" --notes-file notes.md)
+        if [ "$PRERELEASE" = "true" ]; then flags+=(--prerelease); fi
+        gh release create "$TAG" "${flags[@]}" \
+          "dist/nhl24-pc-online-v${VERSION}-windows.zip" \
+          "dist/nhl24-pc-online-v${VERSION}-linux.AppImage" \
+          "dist/SHA256SUMS.txt"
+        echo "Draft created. Open it under Releases, read it, and publish it yourself." >> "$GITHUB_STEP_SUMMARY"

@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Copyright 2026 nhl24pc contributors
 // SPDX-License-Identifier: GPL-2.0-or-later
 //
 // NHL port diagnostics: a sampling profiler for one thread (the GPU command processor).
@@ -5,7 +6,7 @@
 // Every period the target thread is suspended, its call stack is unwound, and the sample
 // is counted. Every 10 seconds the totals are written to <user>/log/nhl24_samples.txt as
 //   <count>;<module>+<rva of the innermost frame>;<rva of each emulator frame, innermost first>
-// which work\auto\samples.py turns into per-function and per-module shares.
+// so a script can add them up per function and per module.
 
 #include "video_core/amdgpu/gpu_sampler.h"
 

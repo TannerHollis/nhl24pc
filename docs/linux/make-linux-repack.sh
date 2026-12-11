@@ -48,11 +48,8 @@ install -m644 "$HERE/LINUX.md" "$D/README.md"
 install -m644 "$HERE/LINUX.md" "$HERE/LINUX_RU.md" "$D/"
 install -m644 "$REPO/LICENSE" "$D/LICENSE"
 COMMIT=$(git -C "$REPO" rev-parse HEAD 2>/dev/null || echo unknown)
-SOURCE_REPOSITORY=${NHL24_SOURCE_URL:-}
-if [ -z "$SOURCE_REPOSITORY" ]; then
-    SOURCE_REPOSITORY=$(git -C "$REPO" remote get-url origin 2>/dev/null || true)
-fi
-SOURCE_REPOSITORY=${SOURCE_REPOSITORY:-https://github.com/HajDEO/nhl24pc}
+# Not git's "origin": in our checkouts that is the upstream repository, not this build's source.
+SOURCE_REPOSITORY=${NHL24_SOURCE_URL:-https://github.com/TannerHollis/nhl24pc}
 {
     echo "Source: $SOURCE_REPOSITORY"
     echo "Commit: $COMMIT"

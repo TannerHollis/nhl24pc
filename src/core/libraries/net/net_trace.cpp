@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Copyright 2026 nhl24pc contributors
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <algorithm>
@@ -22,8 +23,10 @@
 #endif
 
 #include "common/path_util.h"
+#include "common/logging/redact.h"
 #include "common/thread.h"
 #include "core/libraries/net/net_trace.h"
+#include "core/libraries/np/port_account.h"
 
 namespace Libraries::Net::Trace {
 
@@ -50,16 +53,27 @@ void Write(const std::string& line) {
     const double t =
         std::chrono::duration<double>(std::chrono::steady_clock::now() - g_start).count();
     std::fprintf(g_file, "[%9.3f] (%s) %s\n", t, Common::GetCurrentThreadName().c_str(),
-                 line.c_str());
+                 Common::Log::Redact(line).c_str()); // no tokens in any log
     std::fflush(g_file);
 }
 
 } // namespace
 
+bool Logging() {
+    static const bool logging = [] {
+        const char* v = std::getenv("NHLPORT_NET_TRACE");
+        return v != nullptr && v[0] == '1';
+    }();
+    return logging;
+}
+
 bool Enabled() {
     static const bool enabled = [] {
         const char* v = std::getenv("NHLPORT_NET_TRACE");
-        return v != nullptr && v[0] == '1';
+        if (v != nullptr && v[0] != '\0') {
+            return v[0] == '1';
+        }
+        return PortAccount::PlayOnlineAtStart();
     }();
     return enabled;
 }
@@ -94,7 +108,7 @@ s32 PlaceholderUserId(u64 account_id) {
 }
 
 void Note(const std::string& line) {
-    if (!Enabled()) {
+    if (!Logging()) {
         return;
     }
     std::scoped_lock lock{g_mutex};
@@ -102,7 +116,7 @@ void Note(const std::string& line) {
 }
 
 void NoteOnce(const std::string& line) {
-    if (!Enabled()) {
+    if (!Logging()) {
         return;
     }
     std::scoped_lock lock{g_mutex};
@@ -209,7 +223,7 @@ void SinkThread() {
 
 std::string RedirectorReply() {
     static std::once_flag started;
-    if (ServerAddress() == 0) {
+    if (ServerAddress() == 0 && Logging()) {
         std::call_once(started, [] { std::thread{SinkThread}.detach(); });
     }
     const u32 ip_host_order = ServerAddress() != 0 ? ntohl(ServerAddress()) : 0x7f000001u;
@@ -281,6 +295,7 @@ u32 ServerFromEnv() {
 
 const u32 g_server_env = ServerFromEnv();
 std::atomic<u32> g_server{g_server_env};
+std::atomic<bool> g_server_known{g_server_env != 0};
 } // namespace
 
 u32 ServerAddress() {
@@ -292,9 +307,15 @@ void SetServerAddress(u32 addr_be) {
         return;
     }
     const u32 address = IsThisPC(addr_be) ? 0 : addr_be;
-    if (g_server.exchange(address) != address) {
+    const bool changed = g_server.exchange(address) != address;
+    g_server_known = true;
+    if (changed) {
         Note("stand-in is now at " + ServerHost() + " (the account server)");
     }
+}
+
+bool ServerKnown() {
+    return Logging() || g_server_known;
 }
 
 std::string ServerHost() {

@@ -389,6 +389,9 @@ bool NetUtilInternal::RetrieveIp() {
 }
 
 int NetUtilInternal::ResolveHostname(const char* hostname, Libraries::Net::OrbisNetInAddr* addr) {
+    if (Libraries::Net::Trace::Enabled() && !Libraries::Net::Trace::ServerKnown()) {
+        return ORBIS_NET_ERETURN; // online, but not signed in to a server yet
+    }
     if (Libraries::Net::Trace::Enabled() && hostname != nullptr && addr != nullptr) {
         Libraries::Net::Trace::NoteOnce(std::string{"lookup   "} + hostname + "  -> answered " +
                                         Libraries::Net::Trace::ServerHost() + " (util)");

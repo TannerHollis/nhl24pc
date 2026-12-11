@@ -29,6 +29,7 @@ using spdlog_stdout = spdlog::sinks::stdout_color_sink_mt;
 #include "common/assert.h"
 #include "common/logging/log.h"
 #include "common/logging/log_file_sink.h"
+#include "common/logging/redact.h"
 #include "common/diag_log.h"
 #include "common/path_util.h"
 #include "common/thread.h"
@@ -65,14 +66,25 @@ void VLog(Class log_class, Level level, const char* file, int line, const char* 
     }
     fmt::memory_buffer msg;
     fmt::vformat_to(fmt::appender(msg), format, args);
+    // nhlport: no token, auth code or password reaches any log. The game's own lines arrive as
+    // "[stdout] text"; the part in front is not its text.
+    const std::string_view raw(msg.data(), msg.size());
+    size_t head = 0;
+    if (log_class == Class::Tty && raw.starts_with('[')) {
+        if (const auto close = raw.find("] "); close != raw.npos && close < 16) {
+            head = close + 2;
+        }
+    }
+    const size_t source = std::hash<std::string_view>{}(file) * 31 + static_cast<size_t>(line);
+    const std::string text =
+        std::string(raw.substr(0, head)) + RedactFrom(source, raw.substr(head));
     // nhlport: the diagnostic log counts warnings / errors per call site.
     Diag::NoteLog(NameOf(log_class), static_cast<int>(level), file, line, func,
-                  std::string_view(msg.data(), msg.size()));
+                  text);
     const std::string_view fn = std::string_view(func) == "operator()" ? "lambda" : func;
     logger->log(ToSpdlog(level), "[{}] <{}> ({}) {}:{} {}: {}", NameOf(log_class),
                 NameOf(ToSpdlog(level)), Common::GetCurrentThreadName(),
-                spdlog::source_loc::basename(file), line, fn,
-                std::string_view(msg.data(), msg.size()));
+                spdlog::source_loc::basename(file), line, fn, text);
 }
 
 template <typename T>

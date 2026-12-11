@@ -98,7 +98,7 @@ This option is **highly recommended** for distributions with immutable/atomic fi
 The project uses submodules to manage dependencies, and they need to be initialized before you can build the project. To achieve this, make sure you've cloned the repository with the --recursive flag
 
 ```bash
-git clone --recursive https://github.com/HajDEO/nhl24pc.git
+git clone --recursive https://github.com/TannerHollis/nhl24pc.git
 cd nhl24pc
 ```
 

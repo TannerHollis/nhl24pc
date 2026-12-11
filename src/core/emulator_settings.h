@@ -439,6 +439,8 @@ struct GPUSettings {
     // the window is on.
     Setting<std::string> full_screen_display{""};
     Setting<std::string> present_mode{"Mailbox"};
+    // nhlport: overlay gamma in percent; 0 = whatever the game asks for.
+    Setting<int> overlay_gamma{0};
     Setting<bool> hdr_allowed{false};
     Setting<bool> fsr_enabled{false};
     Setting<bool> rcas_enabled{true};
@@ -480,7 +482,7 @@ NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE(GPUSettings, window_width, window_height, int
                                    vblank_frequency, full_screen, full_screen_mode, present_mode,
                                    hdr_allowed, fsr_enabled, rcas_enabled, rcas_attenuation,
                                    userfaultfd, inline_fetch_shader, ignore_flip_rate,
-                                   full_screen_display)
+                                   full_screen_display, overlay_gamma)
 
 // -------------------------------
 // Vulkan settings
@@ -543,6 +545,21 @@ public:
     void SetDefaultValues();
     bool TransferSettings();
 
+    // nhlport: the settings the in-game panel (Home) changes. They belong to the signed-in account
+    // (<user>/account_settings/account-<name>.json) or, with nobody signed in, to this PC
+    // (config.json). Save() and Load() follow the same rule.
+    /// Values as a flat object, one entry per setting.
+    nlohmann::json PanelSettings();
+    /// Takes the present values as "already saved", so one-off command-line choices are not stored.
+    void MarkPanelSettingsSaved();
+    bool PanelSettingsChanged();
+    /// Writes the values that changed since the last save; false if the file could not be written.
+    bool SavePanelSettings();
+    /// Switches to an account's settings ("" = this PC's). An account without a file yet starts
+    /// from this PC's present values.
+    void UsePanelSettingsOf(const std::string& account);
+    std::string PanelSettingsAccount();
+
     // Config mode
     ConfigMode GetConfigMode() const {
         return m_configMode;
@@ -590,6 +607,15 @@ private:
     // Runtime-only override: when true, IsShadNetEnabled() reports false for the
     // rest of this run regardless of the persisted setting
     std::atomic<bool> m_shadnet_session_disabled{false};
+
+    // nhlport: panel settings (guarded by m_panel_mutex).
+    std::recursive_mutex m_panel_mutex;
+    std::string m_panel_account;
+    nlohmann::json m_panel_saved = nlohmann::json::object(); // last written or loaded
+    nlohmann::json m_panel_pc = nlohmann::json::object();    // this PC's, while an account is used
+    void ApplyPanelSettings(const nlohmann::json& values);
+    void LoadAccountPanelSettings();
+    bool WriteAccountPanelSettings();
 
     static std::shared_ptr<EmulatorSettingsImpl> s_instance;
     static std::mutex s_mutex;
@@ -756,6 +782,7 @@ public:
     SETTING_FORWARD_BOOL(m_gpu, FullScreen, full_screen)
     SETTING_FORWARD(m_gpu, FullScreenMode, full_screen_mode)
     SETTING_FORWARD(m_gpu, FullScreenDisplay, full_screen_display)
+    SETTING_FORWARD(m_gpu, OverlayGamma, overlay_gamma)
     SETTING_FORWARD(m_gpu, PresentMode, present_mode)
     SETTING_FORWARD(m_gpu, WindowHeight, window_height)
     SETTING_FORWARD(m_gpu, WindowWidth, window_width)

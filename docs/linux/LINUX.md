@@ -1,7 +1,11 @@
 # NHL24 PC on Linux
 
 NHL24 PC runs as a native Linux application. Wine, PowerShell and the Windows launcher are not
-required. The Linux package contains the emulator, a Tk launcher, a command-line installer, a clean
+required.
+
+Playing online on Linux is untested. Sign-ins aren't saved and final scores aren't reported there yet.
+
+The Linux package contains the emulator, a Tk launcher, a command-line installer, a clean
 portable configuration and the current NHL 24 memory patch. You must supply your own legally dumped
 NHL 24 PKG.
 
@@ -54,7 +58,7 @@ sudo pacman -S base-devel clang git cmake ninja sdl2 vulkan-validation-layers li
 Clone all submodules, configure and build:
 
 ```bash
-git clone --recursive https://github.com/HajDEO/nhl24pc.git
+git clone --recursive https://github.com/TannerHollis/nhl24pc.git
 cd nhl24pc
 cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release \
   -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++
@@ -88,13 +92,13 @@ archive records the exact source commit and required glibc/libstdc++ symbol vers
 
 ## AppImage
 
-The workflow also produces `NHL24-PC-v<version>-x86_64.AppImage`. It contains the emulator, Python,
+The workflow also produces `nhl24-pc-online-v<version>-linux.AppImage`. It contains the emulator, Python,
 Tk, launchers, configuration template and game patch in one executable file. GPU drivers remain
 provided by the host system.
 
 ```bash
-chmod +x NHL24-PC-v0.9.5-x86_64.AppImage
-./NHL24-PC-v0.9.5-x86_64.AppImage
+chmod +x nhl24-pc-online-*-linux.AppImage
+./nhl24-pc-online-*-linux.AppImage
 ```
 
 The AppImage is read-only, so installed games, saves, settings and logs are kept in
@@ -102,14 +106,14 @@ The AppImage is read-only, so installed games, saves, settings and logs are kept
 absolute path:
 
 ```bash
-NHL24_DATA_ROOT=/mnt/games/NHL24-PC ./NHL24-PC-v0.9.5-x86_64.AppImage
+NHL24_DATA_ROOT=/mnt/games/NHL24-PC ./nhl24-pc-online-*-linux.AppImage
 ```
 
 The same file exposes the command-line installer:
 
 ```bash
-./NHL24-PC-v0.9.5-x86_64.AppImage install /path/to/base.pkg /path/to/update.pkg
-./NHL24-PC-v0.9.5-x86_64.AppImage play
+./nhl24-pc-online-*-linux.AppImage install /path/to/base.pkg /path/to/update.pkg
+./nhl24-pc-online-*-linux.AppImage play
 ```
 
 To build an AppImage after compiling `build/nhl24`, install `python3-tk`, `curl` and
