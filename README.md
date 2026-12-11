@@ -51,16 +51,23 @@ Everything else, including the launcher and the Linux version, comes from HajDEO
 
 1. Download the Windows zip from [Releases](https://github.com/TannerHollis/nhl24pc/releases) and unzip it. Pick
    any folder except Program Files.
-2. Open `launcher.exe` and choose **Install PKG**. Pick your own NHL 24 package, then do the same with the 1.60
-   update.
+2. Open `launcher.exe` and choose **Install from PKG…**. Pick your own NHL 24 game file (`.pkg`), then do the same
+   with its 1.60 update file.
 3. Press **Play**.
 
 **Linux**
 
 1. Download the AppImage from [Releases](https://github.com/TannerHollis/nhl24pc/releases) and allow it to run as a
    program.
-2. Open it and install your own NHL 24 package and the 1.60 update.
+2. Open it and install your own NHL 24 game file (`.pkg`) and its 1.60 update file.
 3. Press **Play**.
+
+**If Windows says it protected your PC**, choose **More info**, then **Run anyway**. Our files aren't signed, so
+Windows doesn't recognise them yet.
+
+**Starting takes about 20 seconds** behind a loading screen. The first start after an update can take 1 to 3
+minutes while it prepares the graphics again. If the game closes by itself in the first few seconds, start it
+again.
 
 **Already have HajDEO's version?** On Windows, unzip ours over your old folder. Your game, saves and settings
 are kept.
@@ -73,8 +80,12 @@ AMD RDNA), 8 GB of memory and about 40 GB of free space.
 You need the server's address and an invite code, which come with a playtest invite.
 
 1. In the game, press **Home** and open the **Network** tab.
-2. Type the server's address, tick **Play online** and press **Restart the game now**.
-3. Choose **Create account** and enter your invite code. Save the recovery code it gives you.
+2. Type the server's address and press **Enter**. It shows "Saved."
+3. Tick **Play online** and press **Restart the game now**.
+4. When the game starts again, choose **Create account**. Enter your invite code, a username (3 to 16 letters,
+   digits, `-` or `_`) and a password (8 or more characters). Save the recovery code it gives you.
+
+[First time: get online](docs/ONLINE_PLAY.md#first-time-get-online) has the details.
 
 To play a match, choose the same mode as the other player and search at about the same time.
 

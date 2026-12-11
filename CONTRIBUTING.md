@@ -35,7 +35,7 @@ This fork is built with help from AI (Claude), and you can use AI too. If you do
 
 ## Working on the server
 
-Apply in **#become-a-developer** on [Discord](https://discord.gg/6hXCbkj7n). The owner reviews each request and
+Apply in **#contributions** on [Discord](https://discord.gg/6hXCbkj7n). The owner reviews each request and
 may say no.
 
 ## Fixing the base game
