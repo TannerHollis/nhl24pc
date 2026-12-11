@@ -26,6 +26,7 @@
 #include "common/decoder.h"
 #include "common/signal_context.h"
 #include "common/types.h"
+#include "core/loading_screen.h"
 #include "core/signals.h"
 #include "core/tls.h"
 #include "cpu_patches.h"
@@ -2009,8 +2010,10 @@ static RedZonePatchResult PatchSegmentStatically(u64 segment_addr, u64 segment_s
     const auto unique_end = std::ranges::unique(starts).begin();
     starts.erase(unique_end, starts.end());
 
+    LoadingScreen::Begin("Loading the game", static_cast<u32>(starts.size()), false);
     std::unique_lock lock{module->mutex};
     for (size_t function_index = 0; function_index < starts.size(); ++function_index) {
+        LoadingScreen::Step(static_cast<u32>(function_index));
         const uintptr_t function_start = starts[function_index];
         const uintptr_t function_end =
             function_index + 1 < starts.size() ? starts[function_index + 1] : segment_end;

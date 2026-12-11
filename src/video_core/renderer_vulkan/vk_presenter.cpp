@@ -21,6 +21,7 @@
 #include "imgui/shadnet_notifications_layer.h"
 #include "sdl_window.h"
 #include "video_core/buffer_cache/buffer.h"
+#include "video_core/perf_counters.h"
 #include "video_core/renderdoc.h"
 #include "video_core/renderer_vulkan/vk_platform.h"
 #include "video_core/renderer_vulkan/vk_presenter.h"
@@ -866,6 +867,58 @@ Frame* Presenter::PrepareBlankFrame(bool present_thread) {
     return frame;
 }
 
+// Covers the game's black first seconds, until it draws something.
+static void DrawStartingScreen() {
+    static constexpr double FadeSeconds = 0.4;
+    static constexpr double LongestSeconds = 60.0;
+    static bool over = false;
+    static const double shown_at = ImGui::GetTime();
+    static double drawing_at = 0.0;
+    if (over) {
+        return;
+    }
+    const double now = ImGui::GetTime();
+    if (drawing_at == 0.0 && (VideoCore::Perf::draws.load(std::memory_order_relaxed) > 0 ||
+                              now - shown_at > LongestSeconds)) {
+        drawing_at = now;
+    }
+    const double fade = drawing_at == 0.0 ? 0.0 : (now - drawing_at) / FadeSeconds;
+    if (fade >= 1.0) {
+        over = true;
+        return;
+    }
+    const float alpha = 1.0f - static_cast<float>(fade);
+    const auto color = [alpha](u32 r, u32 g, u32 b) {
+        return IM_COL32(r, g, b, static_cast<u32>(255.0f * alpha));
+    };
+    auto* list = ImGui::GetWindowDrawList();
+    const ImVec2 pos = ImGui::GetWindowPos();
+    const ImVec2 size = ImGui::GetWindowSize();
+    const ImVec2 end = pos + size;
+    list->PushClipRect(pos, end);
+    list->AddRectFilledMultiColor(pos, end, color(10, 16, 26), color(10, 16, 26), color(22, 36, 60),
+                                  color(22, 36, 60));
+    const auto line = [&](float height, float center_y, u32 text_color, const char* text) {
+        ImFont* font = ImGui::GetFont();
+        const float width = font->CalcTextSizeA(height, FLT_MAX, 0.0f, text).x;
+        list->AddText(font, height,
+                      {pos.x + (size.x - width) / 2, pos.y + size.y * center_y - height / 2},
+                      text_color, text);
+    };
+    line(size.y / 12, 0.42f, color(255, 255, 255), "NHL24 PC");
+    line(size.y / 30, 0.56f, color(225, 230, 240), "Starting NHL 24...");
+    const float bar = size.x * 0.4f;
+    const ImVec2 bar_pos{pos.x + (size.x - bar) / 2, pos.y + size.y * 0.62f};
+    const float bottom = bar_pos.y + std::max(size.y / 120, 4.0f);
+    list->AddRectFilled(bar_pos, {bar_pos.x + bar, bottom}, color(39, 50, 67));
+    const float glow = bar / 6;
+    const float left =
+        bar_pos.x - glow + (bar + glow) * static_cast<float>(std::fmod(now / 1.6, 1.0));
+    list->AddRectFilled({std::max(left, bar_pos.x), bar_pos.y},
+                        {std::min(left + glow, bar_pos.x + bar), bottom}, color(255, 122, 26));
+    list->PopClipRect();
+}
+
 void Presenter::Present(Frame* frame, bool is_reusing_frame, bool is_game_frame) {
     // Free the frame for reuse
     // nhlport: the frame that was just presented stays reserved (DrawLastFrame re-presents it
@@ -1021,6 +1074,7 @@ void Presenter::Present(Frame* frame, bool is_reusing_frame, bool is_game_frame)
 
                 ImGui::SetCursorPos(ImGui::GetCursorStartPos() + offset);
                 ImGui::Image(game_texture, size);
+                DrawStartingScreen();
 
                 if (EmulatorSettings.IsNullGPU()) {
                     Core::Devtools::Layer::DrawNullGpuNotice();

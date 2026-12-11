@@ -3,6 +3,7 @@
 
 #include "common/serdes.h"
 #include "core/emulator_settings.h"
+#include "core/loading_screen.h"
 #include "shader_recompiler/frontend/fetch_shader.h"
 #include "shader_recompiler/info.h"
 #include "video_core/cache_storage.h"
@@ -336,8 +337,12 @@ void PipelineCache::WarmUp() {
     u32 num_pipelines{};
     u32 num_total_pipelines{};
 
+    Core::LoadingScreen::Begin(
+        "Preparing graphics",
+        Storage::DataBase::Instance().CountBlobs(Storage::BlobType::PipelineKey), true);
     Storage::DataBase::Instance().ForEachBlob(
         Storage::BlobType::PipelineKey, [&](std::vector<u8>&& data) {
+            Core::LoadingScreen::Step(num_total_pipelines);
             ++num_total_pipelines;
 
             Serialization::Archive ar{std::move(data)};

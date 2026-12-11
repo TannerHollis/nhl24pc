@@ -40,6 +40,7 @@ Everything else, including the launcher and the Linux version, comes from HajDEO
 
 - In Threes, the second player can't choose a team yet. They get Chicago, or Carolina if the first player
   chose Chicago.
+- Rarely, the game closes by itself a few seconds after it starts. Start it again.
 - The graphics driver can still crash or freeze the game ("device lost"), sometimes in the middle of a match.
 - The first minutes stutter while the game prepares its graphics. This gets better as you play.
 - On Linux, final scores aren't reported to the server, and you sign in each time you play.

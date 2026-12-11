@@ -44,6 +44,7 @@
 #include "core/libraries/np/np_trophy.h"
 #include "core/libraries/save_data/save_backup.h"
 #include "core/linker.h"
+#include "core/loading_screen.h"
 #include "core/memory.h"
 #include "core/user_settings.h"
 #include "emulator.h"
@@ -648,6 +649,7 @@ void Emulator::Run(std::filesystem::path file, std::vector<std::string> args,
     } else {
         window->SetIcon({});
     }
+    Core::LoadingScreen::Open(window->GetSDLWindow());
 
     const auto& mount_data_dir = Common::FS::GetUserPath(Common::FS::PathType::GameDataDir);
     mnt->Mount(mount_data_dir, "/data");
@@ -745,6 +747,7 @@ void Emulator::Run(std::filesystem::path file, std::vector<std::string> args,
         });
     }
 
+    Core::LoadingScreen::Close();
     linker->Execute(args);
 
     window->InitTimers();

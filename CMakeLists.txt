@@ -1014,6 +1014,8 @@ set(CORE src/core/aerolib/stubs.cpp
          src/core/debugger.h
          src/core/linker.cpp
          src/core/linker.h
+         src/core/loading_screen.cpp
+         src/core/loading_screen.h
          src/core/memory.cpp
          src/core/memory.h
          src/core/module.cpp
