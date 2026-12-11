@@ -15,6 +15,7 @@
 #include "common/logging/log.h"
 #include "core/libraries/net/net_trace.h"
 #include "core/libraries/np/np_handler.h"
+#include "core/libraries/np/port_account.h"
 #include "core/libraries/system/userservice.h"
 #include "core/port_score_report.h"
 
@@ -24,10 +25,17 @@
 
 namespace Core::ScoreReport {
 
+// NHLPORT_REPORT_SCORE=0 is the off switch. Unset, it is on when an account server is configured
+// (the score then goes over the account service, signed with the session token); with no server
+// and no account, offline play is not touched. =1 also works without an account (plain HTTP to
+// NHLPORT_REPORT_URL, for the stand-in test harness).
 bool Enabled() {
     static const bool enabled = [] {
         const char* v = std::getenv("NHLPORT_REPORT_SCORE");
-        return v != nullptr && v[0] == '1';
+        if (v != nullptr && v[0] != '\0') {
+            return v[0] == '1';
+        }
+        return PortAccount::ServerConfigured();
     }();
     return enabled;
 }
@@ -72,7 +80,31 @@ void Skip(const std::string& why) {
     LOG_CRITICAL(Debug, "score report: not sent: {}", why);
 }
 
+// The score goes to the account service over its pinned TLS connection, with the session token the
+// game signed in with: the server takes the player from the token alone. The body has no id.
+bool PostSigned(const nlohmann::json& body) {
+    const std::string text = body.dump();
+    LOG_CRITICAL(Debug, "score report: POST match-result {}", text);
+    const auto reply = PortAccount::PostSigned("match-result", text);
+    if (!reply.signed_in) {
+        return false;
+    }
+    if (!reply.reached) {
+        Skip(reply.text);
+    } else {
+        LOG_CRITICAL(Debug, "score report: reply {} {}", reply.status, reply.text);
+    }
+    return true;
+}
+
 void Post(nlohmann::json body) {
+    if (PostSigned(body)) {
+        return;
+    }
+    const char* only = std::getenv("NHLPORT_REPORT_SCORE");
+    if (only == nullptr || only[0] != '1') {
+        return Skip("not signed in to an account");
+    }
     s32 user_id = -1;
     Libraries::UserService::sceUserServiceGetInitialUser(&user_id);
     const u64 account_id = Libraries::Np::NpHandler::GetInstance().GetAccountId(user_id);

@@ -45,6 +45,10 @@ namespace {
 
 using json = nlohmann::json;
 constexpr u16 DefaultPort = 10443;           // ACCOUNTS.md section 2
+// Sent with every account request; the server refuses games older than it allows
+// (STANDIN_MIN_CLIENT). Not the port's version: raise it only when a change means older games can
+// no longer play online matches with this one.
+constexpr int OnlineVersion = 1;
 constexpr s64 RefreshAheadSeconds = 10 * 60; // renew the 12 h session token this early
 
 s64 NowUnix() {
@@ -230,6 +234,9 @@ std::string ErrorMessage(const std::string& code, int status) {
         return "This account has been disabled by the server owner.";
     if (code == "username_taken")
         return "That username is already taken.";
+    if (code == "update_required")
+        return "Update needed: this version of the game is too old for this server. Get the newest "
+               "version from the server owner, then start the game again.";
     if (code == "rate_limited")
         return "Too many failed attempts. Wait 15 minutes and try again.";
     return "The server refused the request (HTTP " + std::to_string(status) +
@@ -478,7 +485,9 @@ Reply Post(const std::string& endpoint, const json& request) {
         }
         return httplib::SSLVerifierResponse::CertificateAccepted;
     });
-    const auto res = cli.Post("/account/v1/" + endpoint, request.dump(), "application/json");
+    json sent = request;
+    sent["client"] = OnlineVersion;
+    const auto res = cli.Post("/account/v1/" + endpoint, sent.dump(), "application/json");
     if (changed) {
         std::scoped_lock lock{g.m};
         g.cert_warning = "The account server at " + key +
@@ -765,7 +774,7 @@ void DoRefresh(std::string refresh_token, bool remember, bool silent) {
         ClearSessionLocked(true);
         g.message = ErrorMessage(code, r.status);
         g.message_is_error = true;
-    } else if (!silent || !g.session) {
+    } else if (!silent || !g.session || code == "update_required") {
         g.message = ReplyError(r);
         g.message_is_error = true;
     }
@@ -948,6 +957,40 @@ std::optional<std::vector<ServerPing>> ServerPingTable() {
     std::scoped_lock lock{g_ping.m};
     g_ping.wanted_until = std::chrono::steady_clock::now() + std::chrono::seconds(5);
     return g_ping.table;
+}
+
+namespace {
+std::optional<GameIdentity> GameView();
+} // namespace
+
+bool ServerConfigured() {
+    std::scoped_lock lock{g.m};
+    LoadLocked();
+    return !g.server.empty();
+}
+
+SignedReply PostSigned(const std::string& endpoint, const std::string& body) {
+    SignedReply out;
+    std::string token;
+    if (const auto id = GameView(); id && !id->session_token.empty()) {
+        token = id->session_token;
+    }
+    if (token.empty()) {
+        out.text = "not signed in to an account";
+        return out;
+    }
+    json request = json::parse(body, nullptr, false);
+    if (!request.is_object()) {
+        out.text = "body is not a JSON object";
+        return out;
+    }
+    out.signed_in = true;
+    request["session_token"] = token;
+    const Reply r = Post(endpoint, request);
+    out.reached = r.reached;
+    out.status = r.status;
+    out.text = r.reached ? r.body.dump() : r.failure;
+    return out;
 }
 
 std::optional<GameIdentity> Current() {

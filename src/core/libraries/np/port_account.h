@@ -81,6 +81,21 @@ struct ServerPing {
 /// background poll running for a few seconds, so call it while the numbers are shown.
 std::optional<std::vector<ServerPing>> ServerPingTable();
 
+/// True when an account server address is configured (account.json or NHLPORT_ACCOUNT_SERVER),
+/// signed in or not. Offline play with no server is never touched by the score report.
+bool ServerConfigured();
+
+/// What PostSigned got back.
+struct SignedReply {
+    bool signed_in = false; // false: there is no session, nothing was sent
+    bool reached = false;   // the server answered
+    int status = 0;
+    std::string text;       // the answer's JSON text, or the failure
+};
+/// POSTs `body` (JSON text, an object) to /account/v1/<endpoint> over the pinned TLS connection
+/// with the game's session token added as "session_token". The token never goes in a log line.
+SignedReply PostSigned(const std::string& endpoint, const std::string& body);
+
 /// Called once when the hold ends; np_manager uses it to report the SignedIn state change.
 void SetSignInReleasedHandler(std::function<void()> handler);
 
